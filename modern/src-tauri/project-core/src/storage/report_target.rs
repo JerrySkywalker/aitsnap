@@ -23,8 +23,67 @@ pub struct ReportBinding {
 
 pub struct ReportDestination {
     selected: Destination,
-    original: Option<File>,
-    backup: Option<OsString>,
+    original: Option<AppendOriginal>,
+}
+
+struct AppendOriginal {
+    file: File,
+    backup: OsString,
+}
+
+/// A flushed candidate in the selected directory and its exclusive original
+/// handle. Preparing this capability does not change the selected name.
+pub struct ReportPublication {
+    target: ReportDestination,
+    candidate: Option<File>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportPublicationOutcome {
+    Published,
+    CreateCollision,
+}
+
+impl ReportPublication {
+    pub fn publish(self) -> Result<(), ProjectError> {
+        match self.publish_with_outcome()? {
+            ReportPublicationOutcome::Published => Ok(()),
+            ReportPublicationOutcome::CreateCollision => {
+                Err(ProjectError::Conflict("output already exists"))
+            }
+        }
+    }
+
+    pub fn publish_with_outcome(mut self) -> Result<ReportPublicationOutcome, ProjectError> {
+        let candidate = self.candidate.as_ref().ok_or(ProjectError::Integrity(
+            "Word publication candidate is missing",
+        ))?;
+        let original = self
+            .target
+            .original
+            .as_ref()
+            .map(|entry| (entry.backup.as_os_str(), &entry.file));
+        let outcome = self.target.selected.directory.publish_report_candidate(
+            &self.target.selected.name,
+            original,
+            candidate,
+        )?;
+        if outcome == ReportPublicationOutcome::Published {
+            drop(self.candidate.take());
+        }
+        Ok(outcome)
+    }
+}
+
+impl Drop for ReportPublication {
+    fn drop(&mut self) {
+        if let Some(candidate) = self.candidate.take() {
+            self.target
+                .selected
+                .directory
+                .discard_report_candidate(&candidate);
+        }
+    }
 }
 
 impl ReportDestination {
@@ -40,7 +99,7 @@ impl ReportDestination {
                 "selected Word folder identity changed",
             ));
         }
-        let (original, backup) = match expected_sha256 {
+        let original = match expected_sha256 {
             Some(expected) => {
                 if selected.directory.exists(OsStr::new(backup))? {
                     return Err(ProjectError::Conflict(
@@ -55,64 +114,52 @@ impl ReportDestination {
                         "selected Word document identity or content changed",
                     ));
                 }
-                (Some(held), Some(OsString::from(backup)))
+                Some(AppendOriginal {
+                    file: held,
+                    backup: OsString::from(backup),
+                })
             }
             None => {
                 if binding.original.is_some() || selected.exists()? {
                     return Err(ProjectError::Conflict("Word create target already exists"));
                 }
-                (None, None)
+                None
             }
         };
-        Ok(Self {
-            selected,
-            original,
-            backup,
-        })
+        Ok(Self { selected, original })
     }
 
     pub fn original_bytes(&self) -> Result<Option<Vec<u8>>, ProjectError> {
-        self.original.as_ref().map(read).transpose()
+        self.original
+            .as_ref()
+            .map(|entry| read(&entry.file))
+            .transpose()
     }
 
-    pub fn publish(self, bytes: &[u8]) -> Result<(), ProjectError> {
+    pub fn prepare_publication(self, bytes: &[u8]) -> Result<ReportPublication, ProjectError> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_DOCUMENT_BYTES {
             return Err(ProjectError::Invalid(
                 "Word output exceeds the storage limit",
             ));
         }
-        match (self.original, self.backup) {
-            (Some(original), Some(backup)) => self.selected.directory.publish_report_append(
-                &self.selected.name,
-                &backup,
-                original,
-                bytes,
-            ),
-            (None, None) => self.selected.publish(bytes),
-            _ => Err(ProjectError::Integrity(
-                "report file capability is inconsistent",
-            )),
-        }
+        let original = self.original.as_ref().map(|entry| &entry.file);
+        let candidate = self
+            .selected
+            .directory
+            .prepare_report_candidate(original, bytes)?;
+        Ok(ReportPublication {
+            target: self,
+            candidate: Some(candidate),
+        })
+    }
+
+    pub fn publish(self, bytes: &[u8]) -> Result<(), ProjectError> {
+        self.prepare_publication(bytes)?.publish()
     }
 }
 
 fn read(file: &File) -> Result<Vec<u8>, ProjectError> {
-    use std::io::{Seek, SeekFrom};
-    let mut file = file;
-    if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
-        return Err(ProjectError::Invalid(
-            "selected Word document exceeds 64 MiB",
-        ));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(ProjectError::Invalid(
-            "selected Word document exceeds 64 MiB",
-        ));
-    }
-    Ok(bytes)
+    ReportScratch::read_pinned(file, MAX_DOCUMENT_BYTES)
 }
 
 pub(crate) fn snapshot_for(
@@ -139,6 +186,59 @@ pub(crate) fn snapshot_for(
         digest,
     ))
 }
+pub(crate) fn restore_append(
+    selected: &Destination,
+    binding: &ReportBinding,
+    expected: &str,
+    backup: &str,
+) -> Result<(), ProjectError> {
+    match selected.directory.open_file(&selected.name) {
+        Ok(current) => {
+            if same_original(&current, binding, expected)? {
+                return Ok(());
+            }
+            return Err(ProjectError::Conflict(
+                "Word target contains a different file; nothing was replaced",
+            ));
+        }
+        Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let held = selected
+        .directory
+        .reserve_report_append(OsStr::new(backup))?;
+    if !same_original(&held, binding, expected)? {
+        return Err(ProjectError::Conflict(
+            "Word backup identity or content changed",
+        ));
+    }
+    selected
+        .directory
+        .restore_report_backup(&held, &selected.name)
+}
+
+pub(crate) fn verify_present_original(
+    selected: &Destination,
+    binding: &ReportBinding,
+    expected: &str,
+) -> Result<bool, ProjectError> {
+    match selected.directory.open_file(&selected.name) {
+        Ok(held) => same_original(&held, binding, expected),
+        Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn same_original(
+    file: &File,
+    binding: &ReportBinding,
+    expected: &str,
+) -> Result<bool, ProjectError> {
+    use super::platform::report_destination::{identity, plain_data_stream};
+    plain_data_stream(file)?;
+    Ok(Some(identity(file)?) == binding.original && sha256(&read(file)?) == expected)
+}
+
 pub(crate) fn inspect_candidate(selected: &Destination) -> Result<Vec<u8>, ProjectError> {
     let handle = selected.directory.open_file(&selected.name)?;
     super::platform::report_destination::plain_data_stream(&handle)?;
@@ -184,5 +284,31 @@ impl ReportScratch {
 
     pub fn pin_read_only(&self, name: &str) -> Result<File, ProjectError> {
         self.directory.open_file(OsStr::new(name))
+    }
+
+    /// Identify the exact local file held open by the caller.
+    pub fn file_identity(file: &File) -> Result<[u64; 3], ProjectError> {
+        super::platform::report_destination::identity(file)
+    }
+
+    /// Read the same kept-open handle that excludes write, deletion and rename.
+    pub fn read_pinned(file: &File, maximum: u64) -> Result<Vec<u8>, ProjectError> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = file;
+        if file.metadata()?.len() > maximum {
+            return Err(ProjectError::Invalid(
+                "Word staging file exceeds its size limit",
+            ));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        file.take(maximum.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > maximum {
+            return Err(ProjectError::Invalid(
+                "Word staging file exceeds its size limit",
+            ));
+        }
+        Ok(bytes)
     }
 }

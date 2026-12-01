@@ -79,7 +79,13 @@ impl PrivateStage {
 impl Drop for PrivateStage {
     fn drop(&mut self) {
         if let Some(pinned) = self.pinned.take() {
-            for name in ["request.json", "response.json", "document.docx"] {
+            for name in [
+                "request.json",
+                "response.json",
+                super::word_worker::INPUT_DOCUMENT,
+                super::word_worker::OUTPUT_DOCUMENT,
+                super::word_worker::BOOTSTRAP_DOCUMENT,
+            ] {
                 let _ = pinned.discard_generated(name);
             }
             for index in 0..super::word_worker::ITEM_LIMIT {
@@ -221,12 +227,12 @@ mod tests {
         assert!(!dacl.is_null());
         assert_eq!(unsafe { (*dacl).AceCount }, 2);
         let io = ReportScratch::open(&path).unwrap();
-        io.publish("document.docx", b"synthetic").unwrap();
+        io.publish("input.docx", b"synthetic").unwrap();
         io.publish("unrecognized.tmp", b"retain this recovery evidence")
             .unwrap();
         drop(io);
         drop(stage);
-        assert!(!path.join("document.docx").exists());
+        assert!(!path.join("input.docx").exists());
         assert!(path.join("unrecognized.tmp").is_file());
     }
 
@@ -236,7 +242,7 @@ mod tests {
         let stage = PrivateStage::create(parent.path()).unwrap();
         let path = stage.path().to_owned();
         let io = ReportScratch::open(&path).unwrap();
-        io.publish("document.docx", b"synthetic").unwrap();
+        io.publish("input.docx", b"synthetic").unwrap();
         io.publish("request.json", b"fixture").unwrap();
         drop(io);
         drop(stage);

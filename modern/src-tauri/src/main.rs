@@ -411,6 +411,8 @@ fn main() {
             word_report::report_inspect,
             #[cfg(windows)]
             word_report::report_disposition,
+            #[cfg(windows)]
+            word_report::report_restore,
         ])
         .build(tauri::generate_context!());
     match result {

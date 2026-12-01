@@ -4,6 +4,7 @@
 //! Keep the original handle exclusive until the update is no longer reversible.
 
 use super::*;
+use crate::storage::report_target::ReportPublicationOutcome;
 use windows_sys::Win32::{
     Security::{
         DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetKernelObjectSecurity,
@@ -142,45 +143,75 @@ impl Directory {
         Ok(file)
     }
 
-    pub(in crate::storage) fn publish_report_append(
+    pub(in crate::storage) fn prepare_report_candidate(
         &self,
-        name: &OsStr,
-        backup: &OsStr,
-        original: File,
+        original: Option<&File>,
         bytes: &[u8],
-    ) -> Result<(), ProjectError> {
-        validate_component(name)?;
-        validate_component(backup)?;
-        let destination = units(name)?;
-        let backup = units(backup)?;
-        let mut stage = self.report_stage()?;
-        let replaced = (|| -> Result<(), ProjectError> {
-            stage.write_all(bytes)?;
-            stage.sync_all()?;
-            // Fail closed if inheriting the destination directory would expose a
-            // previously restricted document or alter its owner/access descriptor.
-            if owner_and_access(&stage)? != owner_and_access(&original)? {
+    ) -> Result<File, ProjectError> {
+        let mut candidate = self.report_stage()?;
+        let prepare = (|| -> Result<(), ProjectError> {
+            candidate.write_all(bytes)?;
+            candidate.sync_all()?;
+            // Refuse an append that would change the original access descriptor.
+            if let Some(original) = original
+                && owner_and_access(&candidate)? != owner_and_access(original)?
+            {
                 return Err(ProjectError::Invalid(
                     "report append would change document ownership or access",
                 ));
             }
-            // A held read/write or delete handle could not coexist with the
-            // exclusive original. Move that exact file to a non-overwriting
-            // recovery name. The second rename likewise cannot replace any
-            // concurrent arrival. The backup remains even across a crash.
-            rename_new(&original, &self.handle, &backup)?;
-            if let Err(error) = rename_new(&stage, &self.handle, &destination) {
-                // Restore by handle when the destination is still vacant.
-                // Preserve both the backup and any newly arrived file otherwise.
-                let _ = rename_new(&original, &self.handle, &destination);
-                return Err(error);
-            }
             Ok(())
         })();
-        if replaced.is_err() {
-            discard_stage(&stage);
+        if let Err(error) = prepare {
+            discard_stage(&candidate);
+            return Err(error);
         }
-        replaced
+        Ok(candidate)
+    }
+
+    pub(in crate::storage) fn publish_report_candidate(
+        &self,
+        name: &OsStr,
+        append: Option<(&OsStr, &File)>,
+        candidate: &File,
+    ) -> Result<ReportPublicationOutcome, ProjectError> {
+        validate_component(name)?;
+        let destination = units(name)?;
+        let Some((backup, original)) = append else {
+            return match rename_new_io(candidate, &self.handle, &destination) {
+                Ok(()) => Ok(ReportPublicationOutcome::Published),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Ok(ReportPublicationOutcome::CreateCollision)
+                }
+                Err(error) => Err(error.into()),
+            };
+        };
+        validate_component(backup)?;
+        // The durable journal intent precedes these non-overwriting renames.
+        // A crash between them leaves the exact original at the backup name.
+        rename_new(original, &self.handle, &units(backup)?)?;
+        if let Err(error) = rename_new(candidate, &self.handle, &destination) {
+            if rename_new(original, &self.handle, &destination).is_err() {
+                return Err(ProjectError::Conflict(
+                    "Word append interrupted; inspect the verified original backup",
+                ));
+            }
+            return Err(error);
+        }
+        Ok(ReportPublicationOutcome::Published)
+    }
+
+    pub(in crate::storage) fn discard_report_candidate(&self, candidate: &File) {
+        discard_stage(candidate);
+    }
+
+    pub(in crate::storage) fn restore_report_backup(
+        &self,
+        backup: &File,
+        destination: &OsStr,
+    ) -> Result<(), ProjectError> {
+        validate_component(destination)?;
+        rename_new(backup, &self.handle, &units(destination)?)
     }
 
     fn report_stage(&self) -> Result<File, ProjectError> {

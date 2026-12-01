@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // The late-bound COM pattern and inline/table placement follow the public Qt Word bridge.
 
-#define NOMINMAX
-#include <windows.h>
+#include "word_process.h"
+#include <oleacc.h>
 #include <oleauto.h>
-#include <tlhelp32.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -126,33 +125,6 @@ bool equals_path(const std::wstring& actual,const wchar_t* path) {
     return CompareStringOrdinal(actual.c_str(),-1,path,-1,TRUE)==CSTR_EQUAL;
 }
 
-bool word_in_session() {
-    DWORD current{};
-    if (!ProcessIdToSessionId(GetCurrentProcessId(),&current))
-        throw ComFailure{HRESULT_FROM_WIN32(GetLastError())};
-    const auto snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
-    if (snapshot==INVALID_HANDLE_VALUE) throw ComFailure{HRESULT_FROM_WIN32(GetLastError())};
-    PROCESSENTRY32W info{};
-    info.dwSize=sizeof(info);
-    bool found=false;
-    auto advanced=Process32FirstW(snapshot,&info);
-    while (advanced) {
-        if (CompareStringOrdinal(info.szExeFile,-1,L"WINWORD.EXE",-1,TRUE)==CSTR_EQUAL) {
-            DWORD session{};
-            if (!ProcessIdToSessionId(info.th32ProcessID,&session) || current==session) {
-                found=true;
-                break;
-            }
-        }
-        advanced=Process32NextW(snapshot,&info);
-    }
-    const auto error=advanced ? ERROR_SUCCESS : GetLastError();
-    CloseHandle(snapshot);
-    if (!found && error!=ERROR_NO_MORE_FILES && error!=ERROR_SUCCESS)
-        throw ComFailure{HRESULT_FROM_WIN32(error)};
-    return found;
-}
-
 struct Session {
     Object app;
     Object doc;
@@ -160,23 +132,20 @@ struct Session {
     int security{};
     int alerts{};
     bool preferences_read{};
-    void initialize() {
-        // Let the prior, private preflight instance exit. An existing user
-        // Word session remains untouched and yields a retryable busy result.
-        for (int retry=0; word_in_session();++retry) {
-            if (retry==20) throw ComFailure{RPC_E_CALL_REJECTED};
-            Sleep(100);
-        }
-        // Word's published application CLSID. Skip ProgID routines that can
-        // register an unrecognized class or trigger automatic installation.
-        constexpr CLSID word_class{0x000209ff,0,0,{0xc0,0,0,0,0,0,0,0x46}};
-        IDispatch* raw{};
-        require(CoCreateInstance(word_class,nullptr,CLSCTX_LOCAL_SERVER|CLSCTX_NO_CODE_DOWNLOAD,
-                                 IID_IDispatch,reinterpret_cast<void**>(&raw)));
-        app=Object(raw);
-        // Never change settings or quit an instance with any preexisting documents.
-        if (app.get(L"Documents").object().get(L"Count").integer()!=0)
-            throw ComFailure{RPC_E_CALL_REJECTED};
+    void initialize(const word_process::WordChild& child, HWND document_window,
+                    const wchar_t* bootstrap) {
+        if (!child.owns(document_window)) throw ComFailure{E_ACCESSDENIED};
+        IDispatch* dispatch{};
+        require(AccessibleObjectFromWindow(document_window,OBJID_NATIVEOM,IID_IDispatch,
+                                           reinterpret_cast<void**>(&dispatch)));
+        auto window=Object(dispatch);
+        if (!child.owns(document_window)) throw ComFailure{E_ACCESSDENIED};
+        app=window.get(L"Application").object();
+        if (app.get(L"Documents").object().get(L"Count").integer()!=1)
+            throw ComFailure{E_ACCESSDENIED};
+        doc=app.get(L"ActiveDocument").object();
+        if (!equals_path(doc.get(L"FullName").text(),bootstrap))
+            throw ComFailure{E_ACCESSDENIED};
         owned=true;
         security=app.get(L"AutomationSecurity").integer();
         alerts=app.get(L"DisplayAlerts").integer();
@@ -184,21 +153,21 @@ struct Session {
         app.put(L"AutomationSecurity",Value(3)); // msoAutomationSecurityForceDisable
         if (app.get(L"AutomationSecurity").integer()!=3) throw ComFailure{E_ACCESSDENIED};
         app.put(L"DisplayAlerts",Value(0));
+        close();
     }
-    void open(const wchar_t* path,bool readonly) {
+    void open_read_only(const wchar_t* path) {
         auto missing=Value::missing();
         // OpenNoRepairDialog has the same positional arguments in the VBA and
         // PIA contracts. Keep repair, visibility and MRU updates disabled.
         doc=app.get(L"Documents").object().call(L"OpenNoRepairDialog",{
-            Value(path),Value(false),Value(readonly),Value(false),
+            Value(path),Value(false),Value(true),Value(false),
             missing,missing,Value(false),missing,missing,missing,missing,
             Value(false),Value(false),missing,Value(true)
         }).object();
         if (!equals_path(doc.get(L"FullName").text(),path))
             throw ComFailure{E_ACCESSDENIED};
-        if (!readonly && (doc.get(L"ReadOnly").integer()!=0 ||
-                         doc.get(L"ProtectionType").integer()!=-1 ||
-                         doc.get(L"Saved").integer()==0))
+        if (doc.get(L"ReadOnly").integer()==0 || doc.get(L"ProtectionType").integer()!=-1 ||
+            doc.get(L"Saved").integer()==0)
             throw ComFailure{E_ACCESSDENIED};
     }
     void close() {
@@ -208,17 +177,26 @@ struct Session {
         }
     }
     void finish() {
-        close();
         if (!owned) return;
+        // Quit targets a verified private process even if close or restore
+        // failed. The caller also checks the exact process actually exited.
+        HRESULT failure=S_OK;
+        const auto complete=[&failure](auto&& step) {
+            try { step(); }
+            catch (const ComFailure& error) { failure=error.code; }
+            catch (...) { failure=E_FAIL; }
+        };
+        complete([this] { close(); });
+        doc=Object();
         if (preferences_read) {
-            app.put(L"AutomationSecurity",Value(security));
-            app.put(L"DisplayAlerts",Value(alerts));
+            complete([this] { app.put(L"AutomationSecurity",Value(security)); });
+            complete([this] { app.put(L"DisplayAlerts",Value(alerts)); });
             preferences_read=false;
         }
-        if (app.get(L"Documents").object().get(L"Count").integer()!=0)
-            throw ComFailure{RPC_E_CALL_REJECTED};
-        app.call(L"Quit",{Value(0)});
+        complete([this] { app.call(L"Quit",{Value(0)}); });
+        app=Object();
         owned=false;
+        require(failure);
     }
     ~Session() {
         try { finish(); }
@@ -274,37 +252,29 @@ int outcome(HRESULT code) {
         code==HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) return 3;
     return 4;
 }
-}
 
-// Both paths name ordinary private staging files. The caller holds the selected destination.
-extern "C" int aitsnap_word_document(int operation,const wchar_t* path,const wchar_t* marker,
-                                    const wchar_t* fingerprint,const wchar_t* heading,
-                                    const wchar_t* const* images,const wchar_t* const* captions,
-                                    int count,int table) noexcept {
-    try {
-        Apartment apartment;
-        Session session;
-        session.initialize();
+using VerifyOutput = int (*)(void*);
+
+// All document paths are in a private stage. The Rust worker holds both the
+// immutable input and the file confirmed by read-only reopening.
+int report_document(Session& session, int operation, const wchar_t* input, const wchar_t* output,
+                    const wchar_t* marker,const wchar_t* fingerprint,const wchar_t* heading,
+                    const wchar_t* const* images,const wchar_t* const* captions,int count,int table,
+                    VerifyOutput verify_output,void* verify_context) {
         const auto committed=std::wstring(L"COMMITTED:")+fingerprint;
-        session.open(path,operation!=1);
+        session.open_read_only(input);
         auto& doc=session.doc;
         if (operation==2) { // inspect only, including crash recovery
             const auto found=find_marker(doc,marker);
-            const bool verified=found && found.get(L"Value").text()==committed;
-            session.finish();
-            return verified ? 0 : 5;
+            return found && found.get(L"Value").text()==committed ? 0 : 5;
         }
         if (find_marker(doc,marker)) return 5; // fail closed on either marker state
         if (operation==0) {
-            const bool editable=doc.get(L"ProtectionType").integer()==-1 &&
-                doc.get(L"ReadOnlyRecommended").integer()==0;
-            session.finish();
-            return editable ? 0 : 4;
+            return doc.get(L"ReadOnlyRecommended").integer()==0 ? 0 : 4;
         } // no document was opened for writing
         const auto before=image_count(doc);
         const auto prepared=std::wstring(L"PREPARED:")+fingerprint;
         doc.get(L"Variables").object().call(L"Add",{Value(marker),Value(prepared.c_str())});
-        doc.call(L"Save");
         paragraph(end_range(doc),heading);
 
         const auto page=end_range(doc).get(L"Sections").object().item(1).object().get(L"PageSetup").object();
@@ -338,15 +308,43 @@ extern "C" int aitsnap_word_document(int operation,const wchar_t* path,const wch
         const auto variable=find_marker(doc,marker);
         variable.put(L"Value",Value(committed.c_str()));
         if (image_count(doc)!=before+count) throw ComFailure{E_FAIL};
-        doc.call(L"Save");
-        if (doc.get(L"Saved").integer()==0) throw ComFailure{E_FAIL};
+        if (GetFileAttributesW(output)!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND)
+            throw ComFailure{E_ACCESSDENIED};
+        doc.call(L"SaveAs2",{Value(output),Value(12),Value(false),Value::missing(),Value(false)});
+        if (doc.get(L"Saved").integer()==0 || !equals_path(doc.get(L"FullName").text(),output))
+            throw ComFailure{E_FAIL};
+        // Bind the exact saved file while this Word document is still open.
+        // A sharing conflict is a failed operation, with no post-close retry.
+        if (!verify_output(verify_context)) return 5;
         session.close();
-        session.open(path,true);
+        session.open_read_only(output);
         const auto result=find_marker(session.doc,marker);
-        const bool verified=result && result.get(L"Value").text()==committed &&
-            image_count(session.doc)==before+count;
+        return result && result.get(L"Value").text()==committed &&
+            image_count(session.doc)==before+count ? 0 : 5;
+}
+}
+
+extern "C" int aitsnap_word_document(int operation,const wchar_t* input,const wchar_t* output,
+                                    const wchar_t* bootstrap,const wchar_t* owner_job,const wchar_t* nonce,
+                                    const wchar_t* marker,const wchar_t* fingerprint,const wchar_t* heading,
+                                    const wchar_t* const* images,const wchar_t* const* captions,
+                                    int count,int table,VerifyOutput verify_output,void* verify_context) noexcept {
+    try {
+        word_process::SessionGate gate;
+        require(gate.acquire());
+        word_process::PrivateDesktop desktop;
+        require(desktop.create(nonce));
+        Apartment apartment;
+        word_process::WordChild child;
+        require(child.start(desktop,owner_job,bootstrap));
+        HWND document_window{};
+        require(child.model_window(desktop,document_window));
+        Session session;
+        session.initialize(child,document_window,bootstrap);
+        const int result=report_document(session,operation,input,output,marker,
+            fingerprint,heading,images,captions,count,table,verify_output,verify_context);
         session.finish();
-        return verified ? 0 : 5;
+        return child.wait_for_exit(4000) ? result : 5;
     } catch (const ComFailure& failure) {
         return outcome(failure.code);
     } catch (...) {

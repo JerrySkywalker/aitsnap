@@ -7,6 +7,7 @@ use aitsnap_project_core::word::{ReportLayout, ReportScratch, report_digest};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
+    ffi::c_void,
     fs::File,
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
@@ -17,19 +18,24 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_TIMEOUT, HANDLE},
+    Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_TIMEOUT, GetLastError, HANDLE, SetLastError,
+    },
     System::{
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, OpenJobObjectW, SetInformationJobObject,
+            TerminateJobObject,
         },
-        Threading::CREATE_NO_WINDOW,
+        Threading::{CREATE_NO_WINDOW, GetCurrentProcess},
     },
 };
 
 pub const DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
+// JOB_OBJECT_QUERY access mask from winnt.h.
+const JOB_OBJECT_QUERY: u32 = 0x0004;
 const REQUEST_BYTES: u64 = 64 * 1024;
 const RESPONSE_BYTES: u64 = 4096;
 const PNG_BYTES: u64 = 72 * 1024 * 1024;
@@ -37,8 +43,10 @@ pub(super) const ITEM_LIMIT: usize = 16;
 
 const WORKER_FLAG: &str = "--word-report-worker";
 const GATE: u8 = b'W';
-pub const PROTOCOL_VERSION: u8 = 1;
-pub const DOCUMENT: &str = "document.docx";
+pub const PROTOCOL_VERSION: u8 = 2;
+pub const INPUT_DOCUMENT: &str = "input.docx";
+pub const OUTPUT_DOCUMENT: &str = "output.docx";
+pub const BOOTSTRAP_DOCUMENT: &str = "bootstrap.docx";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +97,7 @@ pub struct Receipt {
     operation: Operation,
     marker: String,
     fingerprint: String,
+    input_sha256: String,
     pub outcome: Outcome,
     pub document_sha256: Option<String>,
 }
@@ -96,7 +105,11 @@ pub struct Receipt {
 unsafe extern "C" {
     fn aitsnap_word_document(
         operation: i32,
-        path: *const u16,
+        input: *const u16,
+        output: *const u16,
+        bootstrap: *const u16,
+        owner_job: *const u16,
+        nonce: *const u16,
         marker: *const u16,
         fingerprint: *const u16,
         heading: *const u16,
@@ -104,6 +117,8 @@ unsafe extern "C" {
         captions: *const *const u16,
         count: i32,
         table: i32,
+        verify_output: extern "C" fn(*mut c_void) -> i32,
+        verify_context: *mut c_void,
     ) -> i32;
 }
 
@@ -162,6 +177,7 @@ impl Receipt {
             && self.operation == request.operation
             && self.marker == request.marker
             && self.fingerprint == request.fingerprint
+            && self.input_sha256 == request.document_sha256
             && (self.outcome == Outcome::Complete) == self.document_sha256.is_some()
             && self.document_sha256.as_deref().is_none_or(is_digest)
     }
@@ -186,9 +202,10 @@ fn worker_inner() -> Result<(), ()> {
     }
     let path = env::current_dir().map_err(|_| ())?;
     let stage = ReportScratch::open(&path).map_err(|_| ())?;
-    let descriptor = stage.read("request.json", REQUEST_BYTES).map_err(|_| ())?;
+    let request_file = stage.pin_read_only("request.json").map_err(|_| ())?;
+    let descriptor = ReportScratch::read_pinned(&request_file, REQUEST_BYTES).map_err(|_| ())?;
     let request: Request = serde_json::from_slice(&descriptor).map_err(|_| ())?;
-    if !request.valid(stage.path()) {
+    if !request.valid(stage.path()) || !current_process_has_job(&request.nonce) {
         return Err(());
     }
     let (outcome, document_sha256) = execute(&stage, &request);
@@ -199,6 +216,7 @@ fn worker_inner() -> Result<(), ()> {
         operation: request.operation,
         marker: request.marker,
         fingerprint: request.fingerprint,
+        input_sha256: request.document_sha256,
         outcome,
         document_sha256,
     };
@@ -208,7 +226,10 @@ fn worker_inner() -> Result<(), ()> {
 }
 
 fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>) {
-    let Ok(document) = stage.read(DOCUMENT, DOCUMENT_BYTES) else {
+    let Ok(input) = stage.pin_read_only(INPUT_DOCUMENT) else {
+        return (Outcome::Unsupported, None);
+    };
+    let Ok(document) = ReportScratch::read_pinned(&input, DOCUMENT_BYTES) else {
         return (Outcome::Unsupported, None);
     };
     if report_digest(&document) != request.document_sha256
@@ -224,7 +245,7 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
         let Ok(pinned) = stage.pin_read_only(&name) else {
             return (Outcome::Unsupported, None);
         };
-        let Ok(bytes) = stage.read(&name, PNG_BYTES) else {
+        let Ok(bytes) = ReportScratch::read_pinned(&pinned, PNG_BYTES) else {
             return (Outcome::Unsupported, None);
         };
         if !valid_png(&bytes) || report_digest(&bytes) != proof.sha256 {
@@ -235,7 +256,25 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
         captions.push(wide_text(&proof.caption));
     }
 
-    let path = wide_path(&stage.path().join(DOCUMENT));
+    let Ok(seed) = super::word_docx::blank_docx() else {
+        return (Outcome::Unsupported, None);
+    };
+    let Ok(bootstrap_file) = stage.publish(BOOTSTRAP_DOCUMENT, &seed) else {
+        return (Outcome::Unsupported, None);
+    };
+    let Ok(bootstrap_handle) = stage.pin_read_only(BOOTSTRAP_DOCUMENT) else {
+        return (Outcome::Unsupported, None);
+    };
+    if !ReportScratch::read_pinned(&bootstrap_handle, DOCUMENT_BYTES)
+        .is_ok_and(|bytes| bytes == seed)
+    {
+        return (Outcome::Unsupported, None);
+    }
+    let input_path = wide_path(&stage.path().join(INPUT_DOCUMENT));
+    let output_path = wide_path(&stage.path().join(OUTPUT_DOCUMENT));
+    let bootstrap_path = wide_path(&bootstrap_file);
+    let owner_job = job_name(&request.nonce);
+    let nonce = wide_text(&request.nonce);
     let marker = wide_text(&request.marker);
     let fingerprint = wide_text(&request.fingerprint);
     let heading = wide_text(&request.heading);
@@ -248,10 +287,18 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
     };
     // All inputs are terminated UTF-16, including every pointer in the
     // matched count-bounded arrays. The buffers and pinned media outlive COM.
+    let mut proof = OutputVerification {
+        stage,
+        output: None,
+    };
     let status = unsafe {
         aitsnap_word_document(
             operation,
-            path.as_ptr(),
+            input_path.as_ptr(),
+            output_path.as_ptr(),
+            bootstrap_path.as_ptr(),
+            owner_job.as_ptr(),
+            nonce.as_ptr(),
             marker.as_ptr(),
             fingerprint.as_ptr(),
             heading.as_ptr(),
@@ -259,6 +306,8 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
             caption_pointers.as_ptr(),
             image_pointers.len() as i32,
             i32::from(request.layout == ReportLayout::Table),
+            lock_output_for_readback,
+            (&mut proof as *mut OutputVerification<'_>).cast(),
         )
     };
     if status != 0 {
@@ -272,17 +321,68 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
             None,
         );
     }
-    let Ok(saved) = stage.read(DOCUMENT, DOCUMENT_BYTES) else {
-        return (Outcome::Unverified, None);
+    if request.operation != Operation::Publish {
+        return (Outcome::Complete, Some(request.document_sha256.clone()));
+    }
+    if let Some(digest) = proof.confirm_readback()
+        && digest != request.document_sha256
+    {
+        return (Outcome::Complete, Some(digest));
+    }
+    (Outcome::Unverified, None)
+}
+
+struct OutputVerification<'a> {
+    stage: &'a ReportScratch,
+    output: Option<BoundOutput>,
+}
+
+struct BoundOutput {
+    file: File,
+    identity: [u64; 3],
+    digest: String,
+}
+
+impl OutputVerification<'_> {
+    fn confirm_readback(&self) -> Option<String> {
+        let bound = self.output.as_ref()?;
+        let named = self.stage.pin_read_only(OUTPUT_DOCUMENT).ok()?;
+        let identity = ReportScratch::file_identity(&named).ok()?;
+        let bytes = ReportScratch::read_pinned(&bound.file, DOCUMENT_BYTES).ok()?;
+        (identity == bound.identity && report_digest(&bytes) == bound.digest)
+            .then(|| bound.digest.clone())
+    }
+}
+
+extern "C" fn lock_output_for_readback(context: *mut c_void) -> i32 {
+    // Called synchronously by the STA bridge. Context and stage remain live
+    // from before Word SaveAs until after marker verification and shutdown.
+    let Some(verification) = (unsafe { context.cast::<OutputVerification<'_>>().as_mut() }) else {
+        return 0;
     };
-    if super::word_docx::restricted_docx(&saved).is_err() {
-        return (Outcome::Unverified, None);
+    if verification.output.is_some() {
+        return 0;
     }
-    let digest = report_digest(&saved);
-    if (request.operation == Operation::Publish) == (digest == request.document_sha256) {
-        return (Outcome::Unverified, None);
+    // This pin is acquired before Word releases the saved document. A
+    // live writer, deleter or writable mapping makes the strict open fail.
+    let Ok(file) = verification.stage.pin_read_only(OUTPUT_DOCUMENT) else {
+        return 0;
+    };
+    let Ok(identity) = ReportScratch::file_identity(&file) else {
+        return 0;
+    };
+    let Ok(bytes) = ReportScratch::read_pinned(&file, DOCUMENT_BYTES) else {
+        return 0;
+    };
+    if super::word_docx::restricted_docx(&bytes).is_err() {
+        return 0;
     }
-    (Outcome::Complete, Some(digest))
+    verification.output = Some(BoundOutput {
+        file,
+        identity,
+        digest: report_digest(&bytes),
+    });
+    1
 }
 
 fn valid_png(bytes: &[u8]) -> bool {
@@ -320,6 +420,10 @@ pub fn dispatch(
         return Err(());
     }
     stage.publish("request.json", &descriptor).map_err(|_| ())?;
+    let manifest = stage.pin_read_only("request.json").map_err(|_| ())?;
+    if ReportScratch::read_pinned(&manifest, REQUEST_BYTES).map_err(|_| ())? != descriptor {
+        return Err(());
+    }
     let image = env::current_exe().map_err(|_| ())?;
     let mut child = Command::new(image)
         .arg(WORKER_FLAG)
@@ -330,7 +434,7 @@ pub fn dispatch(
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|_| ())?;
-    supervise(&mut child, timeout)?;
+    supervise(&mut child, timeout, Some(&request.nonce))?;
     let bytes = stage
         .read("response.json", RESPONSE_BYTES)
         .map_err(|_| ())?;
@@ -341,21 +445,48 @@ pub fn dispatch(
     Ok(result)
 }
 
+fn job_name(nonce: &str) -> Vec<u16> {
+    wide_text(&format!("Local\\AITSnap.Word.Report.{nonce}"))
+}
+
+fn current_process_has_job(nonce: &str) -> bool {
+    let name = job_name(nonce);
+    // Borrow query access only for the synchronous membership verification.
+    // The host remains the sole holder of the Job handle during Office work.
+    let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return false;
+    }
+    let job = ProcessJob(handle);
+    let mut member = 0;
+    (unsafe { IsProcessInJob(GetCurrentProcess(), job.0, &mut member) }) != 0 && member != 0
+}
+
 struct ProcessJob(HANDLE);
 
 impl ProcessJob {
-    fn assign(child: &Child) -> io::Result<Self> {
+    fn assign(child: &Child, nonce: Option<&str>) -> io::Result<Self> {
         // The helper waits for one byte. No COM operation can run before this succeeds.
-        let handle = unsafe { CreateJobObjectW(null(), null()) };
+        let name = nonce.map(job_name);
+        let handle = unsafe {
+            SetLastError(0);
+            CreateJobObjectW(null(), name.as_ref().map_or(null(), |value| value.as_ptr()))
+        };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
         let job = Self(handle);
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Word worker Job identity already exists",
+            ));
+        }
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        limits.BasicLimitInformation.ActiveProcessLimit = 1;
+        limits.BasicLimitInformation.ActiveProcessLimit = 2;
         limits.ProcessMemoryLimit = 512 * 1024 * 1024;
         // Methods take the still-owned job and child handles and a C-layout limits record.
         if unsafe {
@@ -376,15 +507,15 @@ impl ProcessJob {
 
 impl Drop for ProcessJob {
     fn drop(&mut self) {
-        // KILL_ON_JOB_CLOSE is scoped to this private job containing just the helper.
+        // KILL_ON_JOB_CLOSE is scoped to this private Job containing only the helper and its owned Word child.
         unsafe {
             CloseHandle(self.0);
         }
     }
 }
 
-fn supervise(child: &mut Child, timeout: Duration) -> Result<(), ()> {
-    let job = match ProcessJob::assign(child) {
+fn supervise(child: &mut Child, timeout: Duration, nonce: Option<&str>) -> Result<(), ()> {
+    let job = match ProcessJob::assign(child, nonce) {
         Ok(value) => value,
         Err(_) => {
             child.stdin.take();
@@ -476,6 +607,7 @@ mod tests {
             operation: request.operation,
             marker: request.marker.clone(),
             fingerprint: request.fingerprint.clone(),
+            input_sha256: request.document_sha256.clone(),
             outcome: Outcome::Complete,
             document_sha256: Some("e".repeat(64)),
         };
@@ -483,6 +615,9 @@ mod tests {
         response.job_id = "f".repeat(64);
         assert!(!response.valid(&request));
         response.job_id = request.job_id.clone();
+        response.input_sha256 = "f".repeat(64);
+        assert!(!response.valid(&request));
+        response.input_sha256 = request.document_sha256.clone();
         response.document_sha256 = None;
         assert!(!response.valid(&request));
     }
@@ -493,10 +628,47 @@ mod tests {
         let stage = new_stage(root.path()).unwrap();
         let handles = ReportScratch::open(stage.path()).unwrap();
         handles
-            .publish(DOCUMENT, b"synthetic input, not a DOCX")
+            .publish(INPUT_DOCUMENT, b"synthetic input, not a DOCX")
             .unwrap();
         let request = fixture(stage_name(handles.path()).unwrap());
         assert_eq!(execute(&handles, &request), (Outcome::Unsupported, None));
+    }
+
+    #[test]
+    fn verified_docx_paths_remain_pinned_through_readback() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = new_stage(root.path()).unwrap();
+        let staged = ReportScratch::open(stage.path()).unwrap();
+        let bytes = super::super::word_docx::blank_docx().unwrap();
+        let input = staged.publish(INPUT_DOCUMENT, &bytes).unwrap();
+        let output = staged.publish(OUTPUT_DOCUMENT, &bytes).unwrap();
+        let held = staged.pin_read_only(INPUT_DOCUMENT).unwrap();
+        assert!(std::fs::rename(&input, stage.path().join("substitute-input.docx")).is_err());
+        assert!(std::fs::write(&input, b"synthetic other input").is_err());
+        assert_eq!(
+            ReportScratch::read_pinned(&held, DOCUMENT_BYTES).unwrap(),
+            bytes
+        );
+        let mut proof = OutputVerification {
+            stage: &staged,
+            output: None,
+        };
+        let raw = (&mut proof as *mut OutputVerification<'_>).cast();
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let incompatible = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&output)
+            .unwrap();
+        assert_eq!(lock_output_for_readback(raw), 0);
+        assert!(proof.confirm_readback().is_none());
+        drop(incompatible);
+        assert_eq!(lock_output_for_readback(raw), 1);
+        assert!(std::fs::rename(&output, stage.path().join("substitute-output.docx")).is_err());
+        assert_eq!(proof.confirm_readback().unwrap(), report_digest(&bytes));
     }
 
     #[test]
@@ -511,7 +683,7 @@ mod tests {
         let stage = new_stage(root.path()).unwrap();
         let handles = ReportScratch::open(stage.path()).unwrap();
         let invalid_document = b"intentionally invalid synthetic DOCX";
-        handles.publish(DOCUMENT, invalid_document).unwrap();
+        handles.publish(INPUT_DOCUMENT, invalid_document).unwrap();
         let mut request = fixture(stage_name(handles.path()).unwrap());
         request.document_sha256 = report_digest(invalid_document);
         handles
@@ -530,7 +702,10 @@ mod tests {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
-        assert_eq!(supervise(&mut child, Duration::from_secs(5)), Ok(()));
+        assert_eq!(
+            supervise(&mut child, Duration::from_secs(5), Some(&request.nonce)),
+            Ok(())
+        );
         let bytes = handles.read("response.json", RESPONSE_BYTES).unwrap();
         let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
         assert!(receipt.valid(&request));
@@ -547,6 +722,104 @@ mod tests {
         if env::var_os("AITSNAP_TEST_WORD_SLOW").is_some() {
             thread::sleep(Duration::from_secs(30));
         }
+    }
+
+    #[test]
+    #[ignore = "owned in-Job descendant, no Office present"]
+    fn synthetic_word_descendant() {
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "owns a synthetic descendant for the host Job-lifetime test"]
+    fn synthetic_descendant_parent() {
+        let mut gate = [0; 1];
+        io::stdin().read_exact(&mut gate).unwrap();
+        assert_eq!(gate, [GATE]);
+        let nonce = env::var("AITSNAP_TEST_WORD_JOB_NONCE").unwrap();
+        assert!(current_process_has_job(&nonce));
+        let mut child = synthetic_process("synthetic_word_descendant")
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            env::var_os("AITSNAP_TEST_WORD_DESCENDANT_PID").unwrap(),
+            child.id().to_string(),
+        )
+        .unwrap();
+        let _ = child.wait();
+    }
+
+    fn synthetic_process(name: &str) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                &format!("word_worker::tests::{name}"),
+                "--ignored",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+
+    #[test]
+    fn dropping_only_the_worker_job_reaps_its_owned_descendant() {
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0,
+            System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+        };
+        let root = tempfile::tempdir().unwrap();
+        let stage = new_stage(root.path()).unwrap();
+        let nonce = stage_name(stage.path()).unwrap();
+        let probe = stage.path().join("synthetic-descendant.pid");
+        let mut helper = synthetic_process("synthetic_descendant_parent")
+            .env("AITSNAP_TEST_WORD_JOB_NONCE", &nonce)
+            .env("AITSNAP_TEST_WORD_DESCENDANT_PID", &probe)
+            .spawn()
+            .unwrap();
+        let job = ProcessJob::assign(&helper, Some(&nonce)).unwrap();
+        helper.stdin.take().unwrap().write_all(&[GATE]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(value) = std::fs::read_to_string(&probe)
+                && let Ok(pid) = value.parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(25));
+        };
+        let descendant = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        assert!(!descendant.is_null());
+        let mut member = 0;
+        assert_ne!(unsafe { IsProcessInJob(descendant, job.0, &mut member) }, 0);
+        assert_ne!(member, 0);
+        drop(job);
+        assert_eq!(
+            unsafe { WaitForSingleObject(descendant, 3000) },
+            WAIT_OBJECT_0
+        );
+        unsafe {
+            CloseHandle(descendant);
+        }
+        reap(&mut helper);
+        assert!(helper.try_wait().unwrap().is_some());
+        ReportScratch::open(stage.path())
+            .unwrap()
+            .discard_generated("synthetic-descendant.pid")
+            .unwrap();
     }
 
     #[test]
@@ -569,10 +842,13 @@ mod tests {
             command.spawn().unwrap()
         };
         let mut quick = command(false);
-        assert_eq!(supervise(&mut quick, Duration::from_secs(5)), Ok(()));
+        assert_eq!(supervise(&mut quick, Duration::from_secs(5), None), Ok(()));
         assert!(quick.try_wait().unwrap().unwrap().success());
         let mut slow = command(true);
-        assert_eq!(supervise(&mut slow, Duration::from_millis(150)), Err(()));
+        assert_eq!(
+            supervise(&mut slow, Duration::from_millis(150), None),
+            Err(())
+        );
         assert!(
             slow.try_wait()
                 .unwrap()
