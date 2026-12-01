@@ -37,10 +37,11 @@ impl Chord {
             b"SPACE" => 0x20,
             b"PRINTSCREEN" => 0x2c,
             [b'F', ..] => {
-                let number = key[1..]
+                let digits = &key[1..];
+                let number = digits
                     .parse::<u32>()
                     .ok()
-                    .filter(|value| (1..=24).contains(value) && value.to_string() == &key[1..]);
+                    .filter(|value| (1..=24).contains(value) && !digits.starts_with('0'));
                 match number {
                     Some(12) => return Err("F12 是 Windows 保留键。"),
                     Some(number) => 0x70 + number - 1,
@@ -101,14 +102,16 @@ impl Registration {
     }
 
     pub fn start(chords: [Option<Chord>; 2], dispatch: impl Fn(usize) + Send + 'static) -> Self {
-        let mut registration = Self::idle(chords, false);
+        let registration = Self::idle(chords, false);
         if chords.iter().all(Option::is_none) {
             return registration;
         }
         #[cfg(windows)]
         if let Some((worker, statuses)) = native::Worker::start(chords, dispatch) {
-            registration.statuses = statuses;
-            registration.worker = Some(worker);
+            return Self {
+                statuses,
+                worker: Some(worker),
+            };
         }
         #[cfg(not(windows))]
         let _ = dispatch;
@@ -310,7 +313,8 @@ mod native {
         let slot = id.checked_sub(FIRST_ID)?;
         let chord = registered.get(slot).copied().flatten()?;
         let data = key_data as u32;
-        (data & 0xffff == chord.modifiers && data >> 16 == chord.key).then_some(slot)
+        let modifiers = data & 0xffff & !MOD_NOREPEAT;
+        (modifiers == chord.modifiers && data >> 16 == chord.key).then_some(slot)
     }
 
     #[cfg(test)]

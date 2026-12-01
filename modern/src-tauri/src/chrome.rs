@@ -155,6 +155,7 @@ struct Runtime {
     chords: [Option<hotkey::Chord>; 2],
     missing_profiles: [bool; 2],
     registration: hotkey::Registration,
+    closing: bool,
     generation: u64,
     load_error: Option<String>,
     notice: Option<String>,
@@ -191,6 +192,7 @@ impl Runtime {
             chords,
             missing_profiles,
             registration: hotkey::Registration::idle(chords, false),
+            closing: false,
             generation: 0,
             load_error,
             notice: None,
@@ -198,6 +200,9 @@ impl Runtime {
     }
 
     fn ensure_editable(&self) -> UiResult<()> {
+        if self.closing {
+            return Err("工作台正在退出。".into());
+        }
         match &self.load_error {
             Some(reason) => Err(reason.clone()),
             None => Ok(()),
@@ -209,9 +214,14 @@ impl Runtime {
         self.registration = hotkey::Registration::idle(self.chords, self.paused);
     }
 
+    fn shutdown(&mut self) {
+        self.closing = true;
+        self.release();
+    }
+
     fn bind(&mut self, app: &AppHandle) {
         self.release();
-        if self.paused || self.load_error.is_some() {
+        if self.closing || self.paused || self.load_error.is_some() {
             return;
         }
         let eligible =
@@ -242,6 +252,9 @@ impl Runtime {
     }
 
     fn active_action(&self, slot: usize, generation: Option<u64>) -> Option<Action> {
+        if self.closing {
+            return None;
+        }
         if let Some(generation) = generation
             && (generation != self.generation
                 || self.paused
@@ -610,7 +623,7 @@ pub fn release(app: &AppHandle) {
     if let Some(chrome) = app.try_state::<Chrome>()
         && let Ok(mut runtime) = chrome.runtime()
     {
-        runtime.release();
+        runtime.shutdown();
     }
 }
 
@@ -648,6 +661,7 @@ mod tests {
         assert!(settings.normalize().is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn missing_profile_does_not_admit_action_and_stale_generation_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
@@ -671,6 +685,62 @@ mod tests {
             runtime
                 .active_action(0, Some(previous_generation))
                 .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn approved_profile_route_is_preserved_and_shutdown_closes_admission() {
+        use aitsnap_capture_core::{Display, Rect};
+        use aitsnap_project_core::{CaptureProfile, CaptureRegion};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(dir.path()).unwrap();
+        let rect = Rect {
+            x: -2,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let saved = workspace
+            .save_capture_profile(
+                "owned test profile",
+                CaptureProfile {
+                    regions: vec![CaptureRegion {
+                        name: "selection".into(),
+                        enabled: true,
+                        rect,
+                    }],
+                    displays: vec![Display {
+                        id: "synthetic".into(),
+                        bounds: rect,
+                        dpi_x: Some(96),
+                        dpi_y: Some(96),
+                        primary: true,
+                    }],
+                },
+            )
+            .unwrap();
+        let action = Action::Profile {
+            profile_id: saved.id,
+            route: Route::SaveAndCopy,
+        };
+        let mut preferences = Preferences::default();
+        preferences.primary.as_mut().unwrap().action = action.clone();
+        workspace
+            .save_capture_control_preferences(0, &preferences)
+            .unwrap();
+        let mut runtime = Runtime::load(&workspace);
+        assert_eq!(runtime.active_action(0, None), Some(action));
+        assert!(runtime.ensure_editable().is_ok());
+        runtime.shutdown();
+        assert!(runtime.active_action(0, None).is_none());
+        assert!(runtime.ensure_editable().is_err());
+        assert!(
+            !runtime
+                .registration
+                .statuses()
+                .contains(&hotkey::Status::Active)
         );
     }
 
