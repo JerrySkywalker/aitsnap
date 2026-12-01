@@ -24,7 +24,7 @@ impl Workspace {
         if revision == 0 {
             return Ok(None);
         }
-        let value = directory.read_json(revision_name(revision), MAX_PREFERENCES_BYTES)?;
+        let value = read_published_preferences(&directory, revision)?;
         Ok(Some((revision, value)))
     }
 
@@ -60,6 +60,43 @@ impl Workspace {
         directory.publish(OsStr::new(&revision_name(revision)), &bytes)?;
         Ok(revision)
     }
+}
+
+fn read_published_preferences<T: DeserializeOwned>(
+    directory: &Directory,
+    revision: u64,
+) -> Result<T, ProjectError> {
+    let name = revision_name(revision);
+    read_after_publication(
+        || directory.read_json(&name, MAX_PREFERENCES_BYTES),
+        std::thread::sleep,
+    )
+}
+
+fn read_after_publication<T>(
+    mut read: impl FnMut() -> Result<T, ProjectError>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<T, ProjectError> {
+    // The immutable name can become visible before the writer drops its
+    // exclusive staging handle. Retry only that exact Windows file-open error.
+    for delay_ms in [10, 20, 40] {
+        let result = read();
+        if !result.as_ref().is_err_and(transient_publication_sharing) {
+            return result;
+        }
+        wait(std::time::Duration::from_millis(delay_ms));
+    }
+    read()
+}
+
+fn transient_publication_sharing(error: &ProjectError) -> bool {
+    #[cfg(windows)]
+    if let ProjectError::Io(error) = error {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        return error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32);
+    }
+    let _ = error;
+    false
 }
 
 fn revision_name(revision: u64) -> String {
@@ -160,6 +197,73 @@ mod tests {
                 .unwrap(),
             Some((revision, value))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retries_renamed_record_while_its_exclusive_publish_handle_is_live() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(folder.path()).unwrap();
+        workspace
+            .save_capture_control_preferences(0, &json!("prior"))
+            .unwrap();
+        let directory = workspace.root.child(OsStr::new(DIRECTORY), false).unwrap();
+        let newest = revision_name(2);
+        let mut writer = Some(
+            directory
+                .publish_tracked(OsStr::new(&newest), br#""latest""#)
+                .unwrap(),
+        );
+        assert_eq!(latest_revision(&directory).unwrap().0, 2);
+        let mut waits = Vec::new();
+        let loaded: Value = read_after_publication(
+            || directory.read_json(&newest, MAX_PREFERENCES_BYTES),
+            |delay| {
+                waits.push(delay);
+                drop(writer.take());
+            },
+        )
+        .unwrap();
+        assert_eq!(loaded, json!("latest"));
+        assert_eq!(waits, [std::time::Duration::from_millis(10)]);
+        assert_eq!(
+            workspace
+                .load_capture_control_preferences::<Value>()
+                .unwrap(),
+            Some((2, json!("latest")))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persistent_sharing_is_bounded_and_all_other_errors_return_immediately() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+
+        let mut calls = 0;
+        let mut waited = std::time::Duration::ZERO;
+        let result: Result<Value, _> = read_after_publication(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32).into())
+            },
+            |delay| waited += delay,
+        );
+        assert!(result.as_ref().is_err_and(transient_publication_sharing));
+        assert_eq!(calls, 4);
+        assert_eq!(waited, std::time::Duration::from_millis(70));
+
+        for error in [
+            ProjectError::Integrity("malformed JSON"),
+            ProjectError::Invalid("oversized JSON"),
+            io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32).into(),
+        ] {
+            let mut error = Some(error);
+            let result: Result<Value, _> = read_after_publication(
+                || Err(error.take().expect("read ran more than once")),
+                |_| panic!("permanent errors must not wait"),
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[test]

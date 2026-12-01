@@ -219,36 +219,35 @@ impl Runtime {
         self.release();
     }
 
-    fn bind(&mut self, app: &AppHandle) {
-        self.release();
-        if self.closing || self.paused || self.load_error.is_some() {
+    fn start_worker(&mut self, app: &AppHandle) {
+        if self.closing || self.paused || self.load_error.is_some() || self.registration.running() {
             return;
         }
-        let eligible =
-            std::array::from_fn(|slot| self.chords[slot].filter(|_| !self.missing_profiles[slot]));
-        let generation = self.generation;
+        let eligible = eligible_chords(self.chords, self.missing_profiles);
         let app = app.clone();
         // A stream of messages can queue at most one action for each slot.
         let queued = [
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         ];
-        self.registration = hotkey::Registration::start(eligible, move |slot| {
-            if queued[slot].swap(true, Ordering::AcqRel) {
-                return;
-            }
-            let flag = Arc::clone(&queued[slot]);
-            let target = app.clone();
-            if app
-                .run_on_main_thread(move || {
-                    ForegroundAction::Hotkey { slot, generation }.activate(&target);
-                    flag.store(false, Ordering::Release);
-                })
-                .is_err()
-            {
-                queued[slot].store(false, Ordering::Release);
-            }
-        });
+        self.registration =
+            hotkey::Registration::start(eligible, self.generation, move |trigger| {
+                let slot = trigger.slot;
+                if queued[slot].swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let flag = Arc::clone(&queued[slot]);
+                let target = app.clone();
+                if app
+                    .run_on_main_thread(move || {
+                        ForegroundAction::Hotkey(trigger).activate(&target);
+                        flag.store(false, Ordering::Release);
+                    })
+                    .is_err()
+                {
+                    queued[slot].store(false, Ordering::Release);
+                }
+            });
     }
 
     fn active_action(&self, slot: usize, generation: Option<u64>) -> Option<Action> {
@@ -345,25 +344,29 @@ pub async fn update_capture_controls(
         if preferences == runtime.preferences {
             return Ok(state.snapshot(&runtime));
         }
-        // Retain the old configuration if a new chord conflicts while enabled.
         let old_chords = runtime.chords;
-        let old_missing = runtime.missing_profiles;
         let old_statuses = runtime.registration.statuses();
-        let rebind = candidate != old_chords || missing != old_missing;
-        if rebind {
-            runtime.chords = candidate;
-            runtime.missing_profiles = missing;
-            runtime.bind(&app);
-            let statuses = runtime.registration.statuses();
+        let current_revision = runtime.revision;
+        let affected = preferences.bindings() != runtime.preferences.bindings()
+            || missing != runtime.missing_profiles;
+        let next_generation = runtime.generation.wrapping_add(1);
+
+        // Register new chords without releasing current ones. The provisional
+        // slot mapping stays invisible until the workspace record is durable.
+        let prepared = if affected && !runtime.paused {
+            runtime.start_worker(&app);
+            let prepared = runtime
+                .registration
+                .prepare(eligible_chords(candidate, missing))
+                .map_err(|finish| format!("设置未保存。{}", shortcut_problem(finish)))?;
             let rejected = (0..candidate.len()).find(|slot| {
-                !runtime.paused
-                    && candidate[*slot].is_some()
-                    && statuses[*slot] != hotkey::Status::Active
+                candidate[*slot].is_some()
+                    && prepared.statuses[*slot] != hotkey::Status::Active
                     && (candidate[*slot] != old_chords[*slot]
                         || old_statuses[*slot] == hotkey::Status::Active)
             });
             if let Some(slot) = rejected {
-                let problem = match statuses[slot] {
+                let problem = match prepared.statuses[slot] {
                     hotkey::Status::Conflict { code } => {
                         format!("按键组合已被占用（Win32 {code}）。")
                     }
@@ -372,28 +375,58 @@ pub async fn update_capture_controls(
                     }
                     _ => "注册失败。".into(),
                 };
-                runtime.chords = old_chords;
-                runtime.missing_profiles = old_missing;
-                runtime.bind(&app);
-                return Err(format!("{}{}原设置已保留。", SLOTS[slot], problem));
+                let rollback = shortcut_problem(prepared.abort());
+                return Err(format!(
+                    "{}{}原设置已保留。{rollback}",
+                    SLOTS[slot], problem
+                ));
             }
-        }
-        match workspace.save_capture_control_preferences(runtime.revision, &preferences) {
-            Ok(revision) => runtime.revision = revision,
+            Some(prepared)
+        } else {
+            None
+        };
+        let revision = match workspace
+            .save_capture_control_preferences(current_revision, &preferences)
+        {
+            Ok(revision) => revision,
             Err(error) => {
-                if rebind {
-                    runtime.chords = old_chords;
-                    runtime.missing_profiles = old_missing;
-                    runtime.bind(&app);
-                }
-                return Err(format!("设置未保存。{error}"));
+                let rollback = prepared.map_or("", |prepared| shortcut_problem(prepared.abort()));
+                return Err(format!("设置未保存。{error}{rollback}"));
+            }
+        };
+        let finish = prepared.map_or(hotkey::Finish::Complete, |prepared| {
+            prepared.commit(next_generation)
+        });
+        runtime.revision = revision;
+        runtime.preferences = preferences;
+        runtime.chords = candidate;
+        runtime.missing_profiles = missing;
+        if affected {
+            runtime.generation = next_generation;
+            if runtime.paused {
+                runtime.registration = hotkey::Registration::idle(candidate, true);
             }
         }
-        runtime.preferences = preferences;
-        runtime.notice = None;
+        runtime.notice = (finish != hotkey::Finish::Complete)
+            .then(|| format!("设置已保存。{}", shortcut_problem(finish)));
         Ok(state.snapshot(&runtime))
     })
     .await
+}
+
+fn eligible_chords(
+    chords: [Option<hotkey::Chord>; 2],
+    missing: [bool; 2],
+) -> [Option<hotkey::Chord>; 2] {
+    std::array::from_fn(|slot| chords[slot].filter(|_| !missing[slot]))
+}
+
+fn shortcut_problem(finish: hotkey::Finish) -> &'static str {
+    match finish {
+        hotkey::Finish::Complete => "",
+        hotkey::Finish::CleanupPending => "系统未释放一个待清理的热键。请重试注册。",
+        hotkey::Finish::WorkerUnavailable => "热键服务已停止，原有注册可能已失效。请重试注册。",
+    }
 }
 
 fn synchronize_shortcuts(app: &AppHandle, pause: Option<bool>, toggle: bool) -> UiResult<Controls> {
@@ -408,7 +441,24 @@ fn synchronize_shortcuts(app: &AppHandle, pause: Option<bool>, toggle: bool) -> 
         pause.unwrap_or(runtime.paused)
     };
     runtime.missing_profiles = runtime.preferences.profile_missing(workspace);
-    runtime.bind(app);
+    if runtime.paused {
+        runtime.release();
+    } else {
+        let generation = runtime.generation.wrapping_add(1);
+        if runtime.registration.running() {
+            let eligible = eligible_chords(runtime.chords, runtime.missing_profiles);
+            let finish = match runtime.registration.prepare(eligible) {
+                Ok(prepared) => prepared.commit(generation),
+                Err(finish) => finish,
+            };
+            runtime.generation = generation;
+            runtime.notice =
+                (finish != hotkey::Finish::Complete).then(|| shortcut_problem(finish).into());
+        } else {
+            runtime.generation = generation;
+            runtime.start_worker(app);
+        }
+    }
     Ok(state.snapshot(&runtime))
 }
 
@@ -426,7 +476,7 @@ enum ForegroundAction {
     Show,
     Profiles,
     TraySlot(usize),
-    Hotkey { slot: usize, generation: u64 },
+    Hotkey(hotkey::Trigger),
 }
 
 impl ForegroundAction {
@@ -454,11 +504,12 @@ impl ForegroundAction {
                         .unwrap_or(Action::Workbench),
                 ))
             }
-            Self::Hotkey { slot, generation } => {
+            Self::Hotkey(trigger) => {
                 let Ok(runtime) = chrome.runtime.try_lock() else {
                     return;
                 };
-                let Some(action) = runtime.active_action(slot, Some(generation)) else {
+                let Some(action) = runtime.active_action(trigger.slot, Some(trigger.revision))
+                else {
                     return;
                 };
                 match action {
@@ -577,7 +628,7 @@ pub fn initialize(app: &App, workspace: &Workspace) -> tauri::Result<()> {
         &runtime.preferences,
         tray_available && tray_reachable(app.handle()),
     );
-    runtime.bind(app.handle());
+    runtime.start_worker(app.handle());
     app.manage(Chrome {
         runtime: Mutex::new(runtime),
         pending: Mutex::default(),
