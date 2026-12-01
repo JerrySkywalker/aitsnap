@@ -7,7 +7,7 @@ AITSnap Modern is an independently buildable React and Tauri candidate for x64 W
 1. 刷新显示器，从示意图拖出大致区域，或输入物理像素坐标。负坐标可用于位于主屏左侧或上方的显示器。
 2. 选定范围后，可确认限时实时预览，选择每秒 1、2 或 5 帧，也可打开独立区域预览。AITSnap 窗口应移到预览范围外。正式截图需单独确认。获取正式截图时，应用暂时隐藏自己的可见窗口。
 3. 将原图添加到场景。图层可裁切、旋转、锁定、分组、对齐、等距分布或适配画布。可设置透明或纯色背景，撤销或重做当前编辑，并保存可重开的场景版本。独立场景预览随当前编辑更新，导出 PNG 不覆盖已有文件。
-4. 已登记热键打开工作台。如果 Ctrl+Shift+F8 被占用，释放后可在工作台重试。剪贴板操作需要从界面主动触发。程序在收到退出请求后释放本机资源。
+4. 在「热键和托盘」设置主热键、备用热键及其动作。热键打开工作台或载入采集配置。配置内可选择启动时进入通知区域、最小化时隐藏到通知区域，也可暂停全局热键。截图和复制仍由自己的原生确认框授权。
 
 ## Local use
 
@@ -15,13 +15,13 @@ Refresh the monitor layout, choose a rectangle in physical pixels, and confirm j
 
 Add saved originals to a scene. Crop, rotate, lock, reorder, align or group layers, distribute them evenly, choose a background, or undo and redo edits. The detached scene viewer follows the current layout using stored originals. Save an editable revision or export to a new local PNG. Reopening a revision checks the original image digests.
 
-The tray opens the workbench or exits. Ctrl+Shift+F8 opens the workbench when registration succeeds. If the shortcut is in use, release it and retry registration from the workbench. The Copy action for the selected original, latest capture or current scene opens a native confirmation for those exact pixels.
+Open Capture Controls to configure the primary and secondary shortcuts, pause shortcuts, or restore the workbench from the tray. A shortcut opens the workbench or loads a capture profile. The tray can keep the workbench hidden on launch or minimize and can exit the app. Copy opens a native confirmation with the selected source and a digest of the prepared frame.
 
 ## Batch capture / 多区域采集
 
-Add physical rectangles from the display map to a capture batch. Choose whether to keep originals, copy one selected region to the clipboard, or do both. A saved profile retains the full display layout. After the display layout changes, review the physical rectangles and confirm the new layout before capture.
+Add physical rectangles from the display map to a capture batch. Choose whether to keep originals, copy one selected region to the clipboard, or do both. A saved profile retains the full display layout. After the display layout changes, review the physical rectangles and confirm the new layout before capture. Batch history records selected rectangles and digests, plus completion or interruption. The copy-only route writes its history without saving an image.
 
-把选区加入多区域采集，选择保存原图、复制一个区域，或同时保存和复制。采集配置保留保存时的显示布局。显示布局变化后，先检查各区域的物理坐标，再确认使用当前布局。
+把选区加入多区域采集，选择保存原图、复制一个区域，或同时保存和复制。采集配置保留保存时的显示布局。显示布局变化后，先检查各区域的物理坐标，再确认使用当前布局。批次记录保留已选区域、摘要和处理结果。只复制的批次不会保存图像。
 
 ## Build
 

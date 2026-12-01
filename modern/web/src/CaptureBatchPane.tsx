@@ -9,7 +9,7 @@ type Revision = { id:string; name:string; savedAtUnixMs:number };
 type OpenProfile = { profile:{regions:Region[]}; matchesCurrentLayout:boolean };
 type RegionResult = { name:string; asset:{id:string}|null; copied:boolean; saveError:string|null; copyError:string|null };
 type Result = { batchId:string; receiptError:string|null; captureDurationMs:number; regions:RegionResult[] };
-type History = { id:string; requestedAtUnixMs:number; route:Route; regionCount:number; status:'captured'|'failed'|'interrupted'; saved:number; copied:boolean };
+type History = { id:string; requestedAtUnixMs:number; route:CaptureOutput; regionCount:number; status:'captured'|'failed'|'interrupted'; saved:number; copied:boolean };
 const historyLabels = {captured:'已处理',failed:'捕获失败',interrupted:'尚无完成记录'};
 const routeLabels = {save:'保存',copy:'复制',save_and_copy:'保存和复制'};
 const errorText = (error:unknown) => typeof error === 'string'?error:'采集批次操作失败。';
