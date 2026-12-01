@@ -7,9 +7,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    ffi::OsStr,
+    fs::{File, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -96,7 +98,7 @@ pub trait WordAdapter {
 #[derive(Debug, Clone)]
 pub struct ReportQueue {
     workspace: Workspace,
-    directory: PathBuf,
+    directory: Arc<storage::Directory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -110,7 +112,7 @@ struct Event {
 
 impl ReportQueue {
     pub(crate) fn open(workspace: Workspace) -> Result<Self, ProjectError> {
-        let directory = storage::child_directory(&workspace.root, "report-queue")?;
+        let directory = workspace.root.child(OsStr::new("report-queue"), true)?;
         let queue = Self {
             workspace,
             directory,
@@ -131,19 +133,19 @@ impl ReportQueue {
         let _guard = self.lock()?;
         let (asset, _) = self.workspace.read_original(asset_id)?;
         let selected = storage::checked_destination(target.as_ref(), "docx")?;
-        let (target, original_target_sha256) = target_snapshot(&selected, mode)?;
+        let original_target_sha256 = target_snapshot(&selected, mode)?;
         let created_at_unix_ms = timestamp()?;
         let job = ReportJob {
             id: new_id(asset_id, created_at_unix_ms),
             asset_id: asset_id.to_owned(),
             source_sha256: asset.sha256,
-            target,
+            target: selected.path(),
             mode,
             original_target_sha256,
             caption: caption.to_owned(),
             created_at_unix_ms,
         };
-        storage::publish_json(&self.queued_path(&job.id), &job)?;
+        self.directory.publish_json(queued_name(&job.id), &job)?;
         Ok(job)
     }
 
@@ -195,9 +197,10 @@ impl ReportQueue {
                 "queued original no longer matches the report",
             ));
         }
-        verify_target(&job)?;
+        let target = storage::checked_destination(&job.target, "docx")?;
+        verify_target(&job, &target)?;
         adapter.preflight(&job).map_err(preflight_error)?;
-        verify_target(&job)?;
+        verify_target(&job, &target)?;
         let marker = marker_for(&job.id);
         self.event(&job, ReportState::Prepared, None)?;
         let result = adapter.save_and_verify(PreparedReport {
@@ -207,7 +210,7 @@ impl ReportQueue {
             marker: &marker,
         });
         if let Ok(commit) = result
-            && valid_commit(&job, &commit, &marker)
+            && valid_commit(&job, &target, &commit, &marker)
         {
             self.event(&job, ReportState::Committed, Some(commit.clone()))?;
             return Ok(ReportStatus {
@@ -225,20 +228,7 @@ impl ReportQueue {
     }
 
     fn lock(&self) -> Result<File, ProjectError> {
-        storage::checked_directory(&self.directory)?;
-        let file = self.directory.join("queue.lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        storage::reject_reparse_open(&mut options);
-        let lock = match options.open(&file) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                storage::check_file(&file)?;
-                options.create_new(false).open(&file)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        storage::check_regular_metadata(&lock.metadata()?)?;
+        let lock = self.directory.lock_file(OsStr::new("queue.lock"))?;
         match lock.try_lock() {
             Ok(()) => Ok(lock),
             Err(TryLockError::WouldBlock) => {
@@ -250,15 +240,8 @@ impl ReportQueue {
 
     fn list_unlocked(&self) -> Result<Vec<ReportStatus>, ProjectError> {
         let mut jobs = Vec::new();
-        for (index, entry) in fs::read_dir(&self.directory)?.enumerate() {
-            if index >= MAX_QUEUE_ENTRIES {
-                return Err(ProjectError::Invalid(
-                    "workspace contains too many Word queue entries",
-                ));
-            }
-            let entry = entry?;
+        for entry in self.directory.names(MAX_QUEUE_ENTRIES)? {
             if let Some(id) = entry
-                .file_name()
                 .to_str()
                 .and_then(|name| name.strip_suffix(".queued.json"))
                 && is_id(id)
@@ -286,28 +269,14 @@ impl ReportQueue {
         Ok(recovered)
     }
 
-    fn queued_path(&self, id: &str) -> PathBuf {
-        self.directory.join(format!("{id}.queued.json"))
-    }
-
-    fn event_path(&self, id: &str, state: ReportState) -> PathBuf {
-        let name = match state {
-            ReportState::Queued => "queued",
-            ReportState::Prepared => "prepared",
-            ReportState::Committed => "committed",
-            ReportState::Uncertain => "uncertain",
-        };
-        self.directory.join(format!("{id}.{name}.json"))
-    }
-
     fn event(
         &self,
         job: &ReportJob,
         state: ReportState,
         commit: Option<WordCommit>,
     ) -> Result<(), ProjectError> {
-        storage::publish_json(
-            &self.event_path(&job.id, state),
+        self.directory.publish_json(
+            event_name(&job.id, state),
             &Event {
                 job_id: job.id.clone(),
                 state,
@@ -318,8 +287,8 @@ impl ReportQueue {
     }
 
     fn read_event(&self, id: &str, state: ReportState) -> Result<Option<Event>, ProjectError> {
-        let path = self.event_path(id, state);
-        let event: Event = match storage::read_json(&path, MAX_RECORD_BYTES) {
+        let name = event_name(id, state);
+        let event: Event = match self.directory.read_json(name, MAX_RECORD_BYTES) {
             Ok(event) => event,
             Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(None);
@@ -343,7 +312,9 @@ impl ReportQueue {
 
     fn read_status(&self, id: &str) -> Result<ReportStatus, ProjectError> {
         validate_id(id)?;
-        let job: ReportJob = storage::read_json(&self.queued_path(id), MAX_RECORD_BYTES)?;
+        let job: ReportJob = self
+            .directory
+            .read_json(queued_name(id), MAX_RECORD_BYTES)?;
         if job.id != id
             || !is_id(&job.asset_id)
             || !is_id(&job.source_sha256)
@@ -377,6 +348,20 @@ impl ReportQueue {
     }
 }
 
+fn queued_name(id: &str) -> String {
+    event_name(id, ReportState::Queued)
+}
+
+fn event_name(id: &str, state: ReportState) -> String {
+    let name = match state {
+        ReportState::Queued => "queued",
+        ReportState::Prepared => "prepared",
+        ReportState::Committed => "committed",
+        ReportState::Uncertain => "uncertain",
+    };
+    format!("{id}.{name}.json")
+}
+
 fn marker_for(id: &str) -> String {
     // Word bookmarks allow up to 40 characters and require a leading letter.
     format!("AITSnap_{}", &id[..32])
@@ -395,27 +380,27 @@ fn preflight_error(failure: WordPreflightFailure) -> ProjectError {
 }
 
 fn target_snapshot(
-    path: &Path,
+    target: &storage::Destination,
     mode: ReportMode,
-) -> Result<(PathBuf, Option<String>), ProjectError> {
+) -> Result<Option<String>, ProjectError> {
     match mode {
-        ReportMode::Create => match fs::symlink_metadata(path) {
-            Ok(_) => Err(ProjectError::Conflict("Word create target already exists")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((path.to_owned(), None)),
-            Err(error) => Err(error.into()),
-        },
-        ReportMode::Append => {
-            let bytes = storage::read_bounded(path, MAX_DOCUMENT_BYTES)?;
-            let digest = storage::sha256(&bytes);
-            Ok((fs::canonicalize(path)?, Some(digest)))
+        ReportMode::Create => {
+            if target.exists()? {
+                return Err(ProjectError::Conflict("Word create target already exists"));
+            }
+            Ok(None)
         }
+        ReportMode::Append => Ok(Some(storage::sha256(
+            &target.read_bounded(MAX_DOCUMENT_BYTES)?,
+        ))),
     }
 }
 
-fn verify_target(job: &ReportJob) -> Result<(), ProjectError> {
-    let selected = storage::checked_destination(&job.target, "docx")?;
-    let (path, digest) = target_snapshot(&selected, job.mode)?;
-    if !storage::same_local_path(&path, &job.target) || job.original_target_sha256 != digest {
+fn verify_target(job: &ReportJob, target: &storage::Destination) -> Result<(), ProjectError> {
+    let digest = target_snapshot(target, job.mode)?;
+    if !storage::same_local_path(&target.path(), &job.target)
+        || job.original_target_sha256 != digest
+    {
         return Err(ProjectError::Conflict(
             "Word target changed after the report was queued",
         ));
@@ -423,14 +408,19 @@ fn verify_target(job: &ReportJob) -> Result<(), ProjectError> {
     Ok(())
 }
 
-fn valid_commit(job: &ReportJob, commit: &WordCommit, marker: &str) -> bool {
+fn valid_commit(
+    job: &ReportJob,
+    target: &storage::Destination,
+    commit: &WordCommit,
+    marker: &str,
+) -> bool {
     if commit.marker != marker
         || !is_id(&commit.document_sha256)
         || job.original_target_sha256.as_ref() == Some(&commit.document_sha256)
     {
         return false;
     }
-    let verified = storage::checked_destination(&job.target, "docx")
-        .and_then(|target| storage::read_bounded(&target, MAX_DOCUMENT_BYTES));
-    verified.is_ok_and(|bytes| storage::sha256(&bytes) == commit.document_sha256)
+    target
+        .read_bounded(MAX_DOCUMENT_BYTES)
+        .is_ok_and(|bytes| storage::sha256(&bytes) == commit.document_sha256)
 }

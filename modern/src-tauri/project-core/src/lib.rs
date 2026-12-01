@@ -8,9 +8,12 @@ pub mod word;
 
 use serde::{Deserialize, Serialize};
 use std::{
-    fmt, fs, io,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    fmt, io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -99,15 +102,21 @@ pub struct ExportReceipt {
 
 #[derive(Debug, Clone)]
 pub struct Workspace {
-    root: PathBuf,
-    assets: PathBuf,
+    root: Arc<storage::Directory>,
+    assets: Arc<storage::Directory>,
 }
 
 impl Workspace {
     /// Open an existing, absolute local workspace directory and initialize its asset store.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, ProjectError> {
-        let root = storage::checked_directory(root.as_ref())?;
-        let assets = storage::child_directory(&root, "assets")?;
+        Self::ensure_root(root, false)
+    }
+
+    /// Initialize an absolute local workspace, optionally creating only its final directory.
+    /// Parent directories must already exist and remain pinned throughout initialization.
+    pub fn ensure_root(root: impl AsRef<Path>, allow_create: bool) -> Result<Self, ProjectError> {
+        let root = storage::Directory::open(root.as_ref(), allow_create)?;
+        let assets = root.child(std::ffi::OsStr::new("assets"), true)?;
         Ok(Self { root, assets })
     }
 
@@ -131,26 +140,18 @@ impl Workspace {
             sha256,
             created_at_unix_ms,
         };
-        self.check_store()?;
-        storage::publish_new(&self.assets.join(format!("{}.png", asset.id)), &png)?;
-        storage::publish_json(&self.assets.join(format!("{}.json", asset.id)), &asset)?;
+        self.assets
+            .publish(std::ffi::OsStr::new(&format!("{}.png", asset.id)), &png)?;
+        self.assets
+            .publish_json(format!("{}.json", asset.id), &asset)?;
         Ok(asset)
     }
 
     /// List committed metadata; image bytes are loaded and checked only when required.
     pub fn list_assets(&self) -> Result<Vec<Asset>, ProjectError> {
-        self.check_store()?;
         let mut assets = Vec::new();
-        let mut count = 0;
-        for entry in fs::read_dir(&self.assets)? {
-            count += 1;
-            if count > MAX_LIST_ENTRIES {
-                return Err(ProjectError::Invalid(
-                    "workspace contains too many asset entries",
-                ));
-            }
-            let entry = entry?;
-            let path = entry.path();
+        for entry in self.assets.names(MAX_LIST_ENTRIES)? {
+            let path = Path::new(&entry);
             if path.extension().and_then(|ext| ext.to_str()) == Some("json")
                 && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
                 && is_id(id)
@@ -236,9 +237,9 @@ impl Workspace {
         scene: &Scene,
         path: impl AsRef<Path>,
     ) -> Result<ExportReceipt, ProjectError> {
-        let path = storage::checked_destination(path.as_ref(), "png")?;
+        let destination = storage::checked_destination(path.as_ref(), "png")?;
         let png = self.render_png(scene)?;
-        storage::publish_new(&path, &png)?;
+        destination.publish(&png)?;
         Ok(ExportReceipt {
             sha256: storage::sha256(&png),
             bytes: png.len() as u64,
@@ -251,18 +252,11 @@ impl Workspace {
         word::ReportQueue::open(self.clone())
     }
 
-    fn check_store(&self) -> Result<(), ProjectError> {
-        storage::checked_directory(&self.assets)?;
-        Ok(())
-    }
-
     fn read_asset(&self, id: &str) -> Result<Asset, ProjectError> {
         validate_id(id)?;
-        self.check_store()?;
-        let asset: Asset = storage::read_json(
-            &self.assets.join(format!("{id}.json")),
-            MAX_ASSET_RECORD_BYTES,
-        )?;
+        let asset: Asset = self
+            .assets
+            .read_json(format!("{id}.json"), MAX_ASSET_RECORD_BYTES)?;
         if asset.id != id || !is_id(&asset.sha256) {
             return Err(ProjectError::Integrity(
                 "capture receipt identity is invalid",
@@ -275,7 +269,9 @@ impl Workspace {
 
     fn read_original(&self, id: &str) -> Result<(Asset, Vec<u8>), ProjectError> {
         let asset = self.read_asset(id)?;
-        let png = storage::read_bounded(&self.assets.join(format!("{id}.png")), MAX_PNG_BYTES)?;
+        let png = self
+            .assets
+            .read_bounded(format!("{id}.png"), MAX_PNG_BYTES)?;
         if storage::sha256(&png) != asset.sha256 {
             return Err(ProjectError::Integrity(
                 "original capture hash does not match its receipt",
