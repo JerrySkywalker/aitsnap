@@ -13,6 +13,7 @@
         "label": "main",
         "title": "AITSnap Modern",
         "visible": false,
+        "decorations": false,
         "width": 1070,
         "height": 720,
         "minWidth": 640,

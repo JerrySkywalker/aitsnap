@@ -653,6 +653,38 @@ pub fn initialize(app: &App, workspace: &Workspace) -> tauri::Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkbenchWindowAction {
+    State,
+    Drag,
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+#[tauri::command]
+pub fn workbench_window(window: Window, action: WorkbenchWindowAction) -> UiResult<Option<bool>> {
+    if window.label() != "main" {
+        return Err("仅工作台可控制自身窗口。".into());
+    }
+
+    let result = match action {
+        WorkbenchWindowAction::State => window.is_maximized().map(Some),
+        WorkbenchWindowAction::Drag => window.start_dragging().map(|()| None),
+        WorkbenchWindowAction::Minimize => window.minimize().map(|()| None),
+        WorkbenchWindowAction::ToggleMaximize => window.is_maximized().and_then(|maximized| {
+            if maximized {
+                window.unmaximize().map(|()| Some(false))
+            } else {
+                window.maximize().map(|()| Some(true))
+            }
+        }),
+        WorkbenchWindowAction::Close => window.close().map(|()| None),
+    };
+    result.map_err(|_| "无法控制 AITSnap 工作台窗口。".into())
+}
+
 pub fn window_event(window: &Window, event: &WindowEvent) {
     if window.label() != "main"
         || !matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(false))

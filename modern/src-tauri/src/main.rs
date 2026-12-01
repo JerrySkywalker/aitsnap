@@ -463,6 +463,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            chrome::workbench_window,
             capture_options,
             chrome::retry_global_shortcut,
             chrome::capture_controls,

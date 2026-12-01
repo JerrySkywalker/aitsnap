@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
+import { WorkbenchTitlebar } from './WorkbenchTitlebar';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
@@ -250,11 +251,12 @@ function App() {
   });
 
   return <>
-    <header className="top"><strong>AITSnap Modern</strong><span>本机截图与合成</span>
-      <button type="button" disabled={busy} onClick={()=>void run(async()=>{await refresh(true);setStatus('显示器已刷新。');})}>刷新显示器</button>
-    </header>
+    <WorkbenchTitlebar busy={busy} onRefresh={()=>void run(async()=>{
+      await refresh(true);
+      setStatus('显示器已刷新。');
+    })} onError={error=>setStatus(message(error))}/>
     <main>
-      <section className="pane" aria-label="截图区域">
+      <section id="capture-pane" className="pane" aria-label="截图区域" tabIndex={-1}>
         <h1>截图区域</h1>
         <Layout key={options.layoutEpoch} items={options.displays} chosen={region} onSelect={chooseRegion}/>
         <div className="monitors">{options.displays.map((display,index)=>
@@ -282,7 +284,7 @@ function App() {
             {entry.context||'截图'} · {entry.width} × {entry.height}
           </button>) : <p>工作区还没有截图。</p>}</div>
       </section>
-      <section className="pane scene" aria-label="合成">
+      <section id="scene-pane" className="pane scene" aria-label="合成" tabIndex={-1}>
         <h2>场景合成</h2>
         <div className="preview">
           {view?.scene===scene ? <img src={view.url} alt="场景合成预览"/> : asset ? <AssetThumbnail asset={asset}/> : <span>添加原图以创建场景。</span>}

@@ -93,7 +93,7 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
     }
   });
 
-  return <section className="pane word-report" aria-label="Word 报告">
+  return <section id="word-pane" className="pane word-report" aria-label="Word 报告" tabIndex={-1}>
     <h2>Word 报告</h2>
     <div className="actions">
       <button type="button" disabled={busy||!asset||items.length>=16}
