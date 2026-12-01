@@ -19,6 +19,10 @@ mod platform;
 mod platform;
 
 pub use platform::Directory;
+#[cfg(windows)]
+pub(crate) fn local_file_identity(file: &std::fs::File) -> Result<[u64; 3], ProjectError> {
+    platform::report_destination::identity(file)
+}
 
 #[cfg(windows)]
 pub(crate) mod report_target;

@@ -2,13 +2,55 @@
 
 use crate::{ProjectError, Workspace, storage::Directory};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{ffi::OsStr, io};
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io::{self, Read},
+};
 
 const DIRECTORY: &str = "capture-control-preferences";
 const MAX_PREFERENCES_BYTES: u64 = 8192;
 const MAX_REVISIONS: usize = 4096;
 
+/// Exact bytes of the bounded source revision reviewed before confirmation.
+pub struct CaptureControlPreferenceSnapshot {
+    revision: u64,
+    bytes: Vec<u8>,
+    #[cfg(windows)]
+    file_id: [u64; 3],
+}
+
 impl Workspace {
+    pub fn snapshot_capture_control_preferences<T: DeserializeOwned>(
+        &self,
+        expected_revision: u64,
+    ) -> Result<(CaptureControlPreferenceSnapshot, T), ProjectError> {
+        let directory = self.root.child(OsStr::new(DIRECTORY), false)?;
+        if expected_revision == 0 || latest_revision(&directory)?.0 != expected_revision {
+            return Err(changed_preferences());
+        }
+        let (_record, bytes) = read_pinned_preferences(&directory, expected_revision)?;
+        let value = serde_json::from_slice(&bytes).map_err(|_| {
+            ProjectError::Integrity("workspace record is not valid for this format")
+        })?;
+        Ok((
+            CaptureControlPreferenceSnapshot {
+                revision: expected_revision,
+                bytes,
+                #[cfg(windows)]
+                file_id: crate::storage::local_file_identity(&_record)?,
+            },
+            value,
+        ))
+    }
+
+    pub fn save_capture_control_preferences_checked<T: Serialize>(
+        &self,
+        expected: &CaptureControlPreferenceSnapshot,
+        value: &T,
+    ) -> Result<u64, ProjectError> {
+        self.save_preferences(expected.revision, Some(expected), value)
+    }
     /// Load the newest immutable preference record through the pinned workspace.
     pub fn load_capture_control_preferences<T: DeserializeOwned>(
         &self,
@@ -35,6 +77,15 @@ impl Workspace {
         expected_revision: u64,
         value: &T,
     ) -> Result<u64, ProjectError> {
+        self.save_preferences(expected_revision, None, value)
+    }
+
+    fn save_preferences<T: Serialize>(
+        &self,
+        expected_revision: u64,
+        snapshot: Option<&CaptureControlPreferenceSnapshot>,
+        value: &T,
+    ) -> Result<u64, ProjectError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|_| ProjectError::Invalid("capture control preferences cannot be encoded"))?;
         if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
@@ -42,13 +93,26 @@ impl Workspace {
                 "capture control preferences are too large",
             ));
         }
-        let directory = self.root.child(OsStr::new(DIRECTORY), true)?;
+        let directory = self.root.child(OsStr::new(DIRECTORY), snapshot.is_none())?;
         let (current, record_count) = latest_revision(&directory)?;
         if expected_revision != current {
-            return Err(ProjectError::Conflict(
-                "capture control preferences changed in another window",
-            ));
+            return Err(changed_preferences());
         }
+        let verified_record = if let Some(snapshot) = snapshot {
+            let (file, current_bytes) = read_pinned_preferences(&directory, current)?;
+            if snapshot.bytes != current_bytes {
+                return Err(changed_preferences());
+            }
+            #[cfg(windows)]
+            if snapshot.file_id != crate::storage::local_file_identity(&file)? {
+                return Err(changed_preferences());
+            }
+            // The pinned Windows read handle denies concurrent write/delete
+            // until the next immutable record has been published.
+            Some(file)
+        } else {
+            None
+        };
         if record_count >= MAX_REVISIONS {
             return Err(ProjectError::Conflict(
                 "capture control preference revision limit reached",
@@ -58,8 +122,36 @@ impl Workspace {
             "capture control preference revision limit reached",
         ))?;
         directory.publish(OsStr::new(&revision_name(revision)), &bytes)?;
+        drop(verified_record);
         Ok(revision)
     }
+}
+
+fn changed_preferences() -> ProjectError {
+    ProjectError::Conflict("capture control preferences changed since they were reviewed")
+}
+
+fn read_pinned_preferences(
+    directory: &Directory,
+    revision: u64,
+) -> Result<(File, Vec<u8>), ProjectError> {
+    let name = revision_name(revision);
+    read_after_publication(
+        || {
+            let mut file = directory.open_file(OsStr::new(&name))?;
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(MAX_PREFERENCES_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_PREFERENCES_BYTES {
+                return Err(ProjectError::Invalid(
+                    "capture control preferences are too large",
+                ));
+            }
+            Ok((file, bytes))
+        },
+        std::thread::sleep,
+    )
 }
 
 fn read_published_preferences<T: DeserializeOwned>(
@@ -167,6 +259,103 @@ mod tests {
                 .read_json::<Value>(revision_name(first), MAX_PREFERENCES_BYTES)
                 .unwrap(),
             old
+        );
+    }
+
+    #[test]
+    fn confirmed_snapshot_rejects_same_revision_edit_or_deletion_without_publishing() {
+        for removal in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let workspace = Workspace::open(folder.path()).unwrap();
+            let reviewed = json!({"startInTray":true,"legacySources":{"startup":"archive-a"}});
+            let restore = json!({"startInTray":false});
+            let revision = workspace
+                .save_capture_control_preferences(0, &reviewed)
+                .unwrap();
+            let (snapshot, stored) = workspace
+                .snapshot_capture_control_preferences::<Value>(revision)
+                .unwrap();
+            assert_eq!(stored, reviewed);
+            let directory = folder.path().join(DIRECTORY);
+            let source = directory.join(revision_name(revision));
+            let modified = br#"{"startInTray":true,"legacySources":{"startup":"archive-b"}}"#;
+            if removal {
+                std::fs::remove_file(&source).unwrap();
+            } else {
+                std::fs::write(&source, modified).unwrap();
+            }
+
+            assert!(matches!(
+                workspace.save_capture_control_preferences_checked(&snapshot, &restore),
+                Err(ProjectError::Conflict(_))
+            ));
+            assert!(!directory.join(revision_name(revision + 1)).exists());
+            if removal {
+                assert!(!source.exists());
+            } else {
+                assert_eq!(std::fs::read(&source).unwrap(), modified);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn confirmed_snapshot_rejects_a_same_bytes_replacement() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(folder.path()).unwrap();
+        let original = json!({"startInTray":true});
+        let revision = workspace
+            .save_capture_control_preferences(0, &original)
+            .unwrap();
+        let (snapshot, _) = workspace
+            .snapshot_capture_control_preferences::<Value>(revision)
+            .unwrap();
+        let directory = folder.path().join(DIRECTORY);
+        let source = directory.join(revision_name(revision));
+        let retained = directory.join("original-test-record.json");
+        let bytes = std::fs::read(&source).unwrap();
+        std::fs::rename(&source, &retained).unwrap();
+        std::fs::write(&source, &bytes).unwrap();
+        assert!(matches!(
+            workspace
+                .save_capture_control_preferences_checked(&snapshot, &json!({"startInTray":false})),
+            Err(ProjectError::Conflict(_))
+        ));
+        assert!(!directory.join(revision_name(revision + 1)).exists());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(std::fs::read(&retained).unwrap(), bytes);
+    }
+
+    #[test]
+    fn confirmed_snapshot_publishes_only_once_and_reopens_exact_restored_values() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(folder.path()).unwrap();
+        let reviewed = json!({"startInTray":true,"legacySources":{"startup":"archive-b"}});
+        let restored = json!({"startInTray":true,"legacySources":{"startup":"archive-a"}});
+        let revision = workspace
+            .save_capture_control_preferences(0, &reviewed)
+            .unwrap();
+        let source = folder.path().join(DIRECTORY).join(revision_name(revision));
+        let original = std::fs::read(&source).unwrap();
+        let (snapshot, _) = workspace
+            .snapshot_capture_control_preferences::<Value>(revision)
+            .unwrap();
+
+        let committed = workspace
+            .save_capture_control_preferences_checked(&snapshot, &restored)
+            .unwrap();
+        assert_eq!(committed, revision + 1);
+        assert!(matches!(
+            workspace.save_capture_control_preferences_checked(&snapshot, &reviewed),
+            Err(ProjectError::Conflict(_))
+        ));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let reopened = Workspace::open(folder.path()).unwrap();
+        assert_eq!(
+            reopened
+                .load_capture_control_preferences::<Value>()
+                .unwrap(),
+            Some((committed, restored))
         );
     }
 

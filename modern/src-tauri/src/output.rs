@@ -4,13 +4,42 @@ use crate::{Project, UiResult, background};
 use aitsnap_project_core::Scene;
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, ipc::Response,
 };
 
-pub(crate) const SCENE_OUTPUT: &str = "scene-output";
+const SCENE_OUTPUT_ROUTE: &str = "scene-output";
+const SCENE_OUTPUT_PREFIX: &str = "scene-output-";
+static NEXT_SCENE_VIEWER: AtomicU32 = AtomicU32::new(1);
+static OPENING_SCENE_VIEWER: AtomicBool = AtomicBool::new(false);
+
+struct OpeningSceneViewer;
+
+impl OpeningSceneViewer {
+    fn begin() -> UiResult<Self> {
+        OPENING_SCENE_VIEWER
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| "场景预览正在打开。")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for OpeningSceneViewer {
+    fn drop(&mut self) {
+        OPENING_SCENE_VIEWER.store(false, Ordering::Release);
+    }
+}
+
+fn next_scene_label() -> UiResult<String> {
+    let sequence = NEXT_SCENE_VIEWER
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            value.checked_add(1)
+        })
+        .map_err(|_| "预览窗口编号已用完。")?;
+    Ok(format!("{SCENE_OUTPUT_PREFIX}{sequence}"))
+}
 pub(crate) const REGION_OUTPUT: &str = "region-output";
 const MAX_OUTPUT_PIXELS: u64 = 2_097_152;
 
@@ -54,25 +83,29 @@ impl NativeViewer {
     }
 }
 
-#[derive(Default)]
 struct ViewerLifetime {
+    label: String,
     destroyed: AtomicBool,
     #[cfg(windows)]
-    native: Option<NativeViewer>,
+    native: std::sync::OnceLock<NativeViewer>,
 }
 
 impl ViewerLifetime {
-    fn bind(_viewer: &WebviewWindow) -> UiResult<Self> {
-        #[cfg(windows)]
-        {
-            let native = NativeViewer::read(_viewer)?;
-            Ok(Self {
-                destroyed: AtomicBool::new(false),
-                native: Some(native),
-            })
+    fn new(label: String) -> Self {
+        Self {
+            label,
+            destroyed: AtomicBool::new(false),
+            #[cfg(windows)]
+            native: std::sync::OnceLock::new(),
         }
-        #[cfg(not(windows))]
-        Ok(Self::default())
+    }
+
+    #[cfg(windows)]
+    fn bind_native(&self, viewer: &WebviewWindow) -> UiResult<()> {
+        let native = NativeViewer::read(viewer)?;
+        self.native
+            .set(native)
+            .map_err(|_| "预览窗口身份已绑定。".into())
     }
 
     fn is_live(&self) -> bool {
@@ -80,25 +113,21 @@ impl ViewerLifetime {
             return false;
         }
         #[cfg(windows)]
-        if self.native.is_some_and(|window| !window.is_live()) {
+        if self.native.get().is_some_and(|window| !window.is_live()) {
             return false;
         }
         true
     }
 
-    fn matches_viewer(&self, viewer: &WebviewWindow) -> bool {
-        #[cfg(windows)]
-        {
-            self.native
-                .is_some_and(|native| NativeViewer::read(viewer).is_ok_and(|now| now == native))
-        }
-        #[cfg(not(windows))]
-        viewer.is_visible().is_ok()
+    fn matches_label(&self, label: &str) -> bool {
+        self.label == label
     }
 
-    fn is_current_viewer(&self, app: &AppHandle) -> bool {
-        app.get_webview_window(SCENE_OUTPUT)
-            .is_some_and(|viewer| self.matches_viewer(&viewer))
+    fn current_viewer(&self, app: &AppHandle) -> Option<WebviewWindow> {
+        // Labels are allocated once in this process. An HWND recycled on the
+        // same thread cannot reappear under this lifetime's name in Tauri.
+        app.get_webview_window(&self.label)
+            .filter(|viewer| self.matches_label(viewer.label()) && self.is_live())
     }
 
     fn retire(&self) {
@@ -150,6 +179,7 @@ impl SceneOutput {
         Ok(epoch)
     }
 
+    #[cfg(test)]
     fn accepts(&self, epoch: u32) -> bool {
         self.session
             .as_ref()
@@ -225,9 +255,9 @@ fn publish_new_viewer(
     output: &Mutex<SceneOutput>,
     lifetime: &Arc<ViewerLifetime>,
     png: Vec<u8>,
-    is_current_viewer: impl FnOnce() -> bool,
+    registered_label: Option<&str>,
 ) -> UiResult<u32> {
-    if !is_current_viewer() || !lifetime.is_live() {
+    if !registered_label.is_some_and(|label| lifetime.matches_label(label)) || !lifetime.is_live() {
         return Err("原生预览窗口已关闭或更换。".into());
     }
     let mut output = lock_output(output)?;
@@ -245,24 +275,52 @@ pub(crate) fn create_window(
     label: &'static str,
     title: &'static str,
 ) -> UiResult<WebviewWindow> {
-    let position = owner.outer_position().map_err(|_| "无法核对工作台位置。")?;
-    let url = WebviewUrl::App(format!("index.html?output={label}").into());
-    let viewer = WebviewWindowBuilder::new(app, label, url)
+    let viewer = build_hidden_output(app, label, label, title)?;
+    position_output(owner, &viewer)?;
+    Ok(viewer)
+}
+
+fn build_hidden_output(
+    app: &AppHandle,
+    label: &str,
+    route: &'static str,
+    title: &'static str,
+) -> UiResult<WebviewWindow> {
+    let url = WebviewUrl::App(format!("index.html?output={route}").into());
+    WebviewWindowBuilder::new(app, label, url)
         .title(title)
         .inner_size(480.0, 360.0)
         .min_inner_size(280.0, 180.0)
         .visible(false)
         .build()
-        .map_err(|_| "无法创建独立预览窗口。")?;
-    if viewer.set_position(position).is_err() {
+        .map_err(|_| "无法创建独立预览窗口。".into())
+}
+
+fn position_output(owner: &WebviewWindow, viewer: &WebviewWindow) -> UiResult<()> {
+    let result = owner
+        .outer_position()
+        .and_then(|position| viewer.set_position(position));
+    if result.is_err() {
         let _ = viewer.close();
         return Err("无法定位独立预览窗口。".into());
     }
-    Ok(viewer)
+    Ok(())
 }
 
-fn accepts_pending_update(output: &Mutex<SceneOutput>, epoch: u32) -> UiResult<bool> {
-    Ok(lock_output(output)?.accepts(epoch))
+fn current_session_viewer(
+    app: &AppHandle,
+    output: &Mutex<SceneOutput>,
+    epoch: u32,
+) -> UiResult<Option<WebviewWindow>> {
+    let lifetime = {
+        let state = lock_output(output)?;
+        state
+            .session
+            .as_ref()
+            .filter(|session| session.epoch == epoch)
+            .map(|session| session.lifetime.clone())
+    };
+    Ok(lifetime.and_then(|lifetime| lifetime.current_viewer(app)))
 }
 
 fn render(state: &Project, scene: &Scene) -> UiResult<Vec<u8>> {
@@ -293,26 +351,35 @@ pub async fn open_scene_output(
                 .map_err(|_| "已有截图操作正在进行。")?;
             render(&state, &scene)?
         };
+        let _opening = OpeningSceneViewer::begin()?;
         let prior = lock_output(&state.scene_output)?.session.clone();
-        if let Some(viewer) = app.get_webview_window(SCENE_OUTPUT) {
-            let prior = prior.as_ref().ok_or("场景预览正在关闭。")?;
-            if !prior.lifetime.matches_viewer(&viewer) {
-                return Err("场景预览已更换。请重新打开。".into());
-            }
+        if let Some((prior, viewer)) = prior.as_ref().and_then(|prior| {
+            prior
+                .lifetime
+                .current_viewer(&app)
+                .map(|viewer| (prior, viewer))
+        }) {
             return reopen_presented_viewer(&state.scene_output, prior, png, || {
                 viewer.show().map_err(|_| "无法显示场景预览。")?;
-                viewer.set_focus().map_err(|_| "无法激活场景预览。".into())
+                viewer.set_focus().map_err(|_| "无法激活场景预览。")?;
+                if prior.lifetime.current_viewer(&app).is_none() {
+                    return Err("场景预览已关闭。".into());
+                }
+                Ok(())
             });
         }
 
-        let viewer = create_window(&app, &window, SCENE_OUTPUT, "AITSnap 场景预览")?;
-        let lifetime = match ViewerLifetime::bind(&viewer) {
-            Ok(bound) => Arc::new(bound),
-            Err(error) => {
-                let _ = viewer.close();
-                return Err(error);
-            }
-        };
+        if let Some(prior) = prior {
+            prior.lifetime.retire();
+            lock_output(&state.scene_output)?.clear(&prior.lifetime);
+        }
+        let lifetime = Arc::new(ViewerLifetime::new(next_scene_label()?));
+        let viewer = build_hidden_output(
+            &app,
+            &lifetime.label,
+            SCENE_OUTPUT_ROUTE,
+            "AITSnap 场景预览",
+        )?;
         let bound_lifetime = lifetime.clone();
         let owner = app.clone();
         viewer.on_window_event(move |event| {
@@ -330,9 +397,19 @@ pub async fn open_scene_output(
             }
         });
 
-        let opened = publish_new_viewer(&state.scene_output, &lifetime, png, || {
-            lifetime.is_current_viewer(&app)
-        });
+        #[cfg(windows)]
+        if let Err(error) = lifetime.bind_native(&viewer) {
+            let _ = viewer.close();
+            return Err(error);
+        }
+        position_output(&window, &viewer)?;
+        let registration = lifetime.current_viewer(&app);
+        let opened = publish_new_viewer(
+            &state.scene_output,
+            &lifetime,
+            png,
+            registration.as_ref().map(|window| window.label()),
+        );
         let epoch = match opened {
             Ok(epoch) => epoch,
             Err(error) => {
@@ -351,7 +428,7 @@ pub async fn open_scene_output(
         }
         // If both presentation and automatic close failed, the surviving
         // viewer keeps a usable token so an explicit open can recover it.
-        if !accepts_pending_update(&state.scene_output, epoch)? {
+        if current_session_viewer(&app, &state.scene_output, epoch)?.is_none() {
             return Err("场景预览已关闭。".into());
         }
         Ok(epoch)
@@ -371,16 +448,19 @@ pub async fn update_scene_output(
             return Err("仅工作台可更新场景预览。".into());
         }
         let state = app.state::<Project>();
-        if !accepts_pending_update(&state.scene_output, epoch)?
-            || app.get_webview_window(SCENE_OUTPUT).is_none()
-        {
+        if current_session_viewer(&app, &state.scene_output, epoch)?.is_none() {
             return Ok(false);
         }
-        let _capture = state
-            .capture
-            .try_lock()
-            .map_err(|_| "已有截图操作正在进行。")?;
-        let png = render(&state, &scene)?;
+        let png = {
+            let _capture = state
+                .capture
+                .try_lock()
+                .map_err(|_| "已有截图操作正在进行。")?;
+            render(&state, &scene)?
+        };
+        if current_session_viewer(&app, &state.scene_output, epoch)?.is_none() {
+            return Ok(false);
+        }
         lock_output(&state.scene_output)?.update(epoch, png)
     })
     .await
@@ -393,13 +473,16 @@ pub async fn read_scene_output(
     previous: u32,
 ) -> UiResult<Response> {
     background(move || {
-        if window.label() != SCENE_OUTPUT {
+        let state = app.state::<Project>();
+        let output = lock_output(&state.scene_output)?;
+        if !output
+            .session
+            .as_ref()
+            .is_some_and(|session| session.lifetime.matches_label(window.label()))
+        {
             return Err("窗口无权读取此预览。".into());
         }
-        let state = app.state::<Project>();
-        Ok(Response::new(
-            lock_output(&state.scene_output)?.frame(previous)?,
-        ))
+        Ok(Response::new(output.frame(previous)?))
     })
     .await
 }
@@ -409,7 +492,7 @@ mod tests {
     use super::*;
 
     fn open(output: &Mutex<SceneOutput>, pixels: u8) -> ViewerSession {
-        let lifetime = Arc::new(ViewerLifetime::default());
+        let lifetime = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
         let epoch = output
             .lock()
             .unwrap()
@@ -422,28 +505,53 @@ mod tests {
     fn missing_or_destroyed_native_new_viewer_cannot_publish_before_cleanup() {
         let output = Mutex::new(SceneOutput::default());
         let original = open(&output, 1);
-        let missing = Arc::new(ViewerLifetime::default());
-        assert!(publish_new_viewer(&output, &missing, vec![2], || false).is_err());
-        assert!(accepts_pending_update(&output, original.epoch).unwrap());
-        assert!(
-            publish_new_viewer(&output, &missing, vec![3], || {
-                missing.retire();
-                true
-            })
-            .is_err()
-        );
+        let missing = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
+        assert!(publish_new_viewer(&output, &missing, vec![2], None).is_err());
+        assert!(accepts(&output, original.epoch));
+        missing.retire();
+        assert!(publish_new_viewer(&output, &missing, vec![3], Some(&missing.label)).is_err());
         assert_eq!(
             output.lock().unwrap().frame(0).unwrap(),
             vec![1, 0, 0, 0, 1]
         );
 
-        let replacement = Arc::new(ViewerLifetime::default());
-        let epoch = publish_new_viewer(&output, &replacement, vec![4], || true).unwrap();
+        let replacement = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
+        let epoch =
+            publish_new_viewer(&output, &replacement, vec![4], Some(&replacement.label)).unwrap();
         let mut state = output.lock().unwrap();
         original.lifetime.retire();
         state.clear(&original.lifetime);
         assert!(state.accepts(epoch));
         assert_eq!(state.frame(0).unwrap(), vec![2, 0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn a_recycled_native_handle_never_registers_the_old_viewer() {
+        let output = Mutex::new(SceneOutput::default());
+        let original = open(&output, 1);
+        let replacement = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
+        assert_ne!(original.lifetime.label, replacement.label);
+        // The platform can report the same numeric HWND under a replacement
+        // registration even before the old lifecycle event arrives.
+        let recycled_hwnd = 0x10240;
+        let registration = (replacement.label.as_str(), recycled_hwnd);
+        let former_registration = (original.lifetime.label.as_str(), recycled_hwnd);
+        assert_eq!(registration.1, former_registration.1);
+        assert!(
+            publish_new_viewer(&output, &original.lifetime, vec![2], Some(registration.0)).is_err()
+        );
+        let epoch =
+            publish_new_viewer(&output, &replacement, vec![3], Some(registration.0)).unwrap();
+        let mut state = output.lock().unwrap();
+        assert!(!state.update(original.epoch, vec![4]).unwrap());
+        original.lifetime.retire();
+        state.clear(&original.lifetime);
+        assert!(state.accepts(epoch));
+        assert_eq!(state.frame(0).unwrap(), vec![2, 0, 0, 0, 3]);
+    }
+
+    fn accepts(output: &Mutex<SceneOutput>, epoch: u32) -> bool {
+        lock_output(output).unwrap().accepts(epoch)
     }
 
     #[test]
@@ -455,7 +563,7 @@ mod tests {
             Err("simulated focus failure".into())
         });
         assert_eq!(failed.unwrap_err(), "simulated focus failure");
-        assert!(accepts_pending_update(&output, original.epoch).unwrap());
+        assert!(accepts(&output, original.epoch));
         let mut state = output.lock().unwrap();
         assert_eq!(state.frame(0).unwrap(), vec![1, 0, 0, 0, 1]);
         assert!(state.update(original.epoch, vec![3]).unwrap());
@@ -466,9 +574,9 @@ mod tests {
     fn destroyed_viewer_rejects_in_flight_update_before_cleanup() {
         let output = Mutex::new(SceneOutput::default());
         let original = open(&output, 1);
-        assert!(accepts_pending_update(&output, original.epoch).unwrap());
+        assert!(accepts(&output, original.epoch));
         original.lifetime.retire();
-        assert!(!accepts_pending_update(&output, original.epoch).unwrap());
+        assert!(!accepts(&output, original.epoch));
         {
             let mut state = output.lock().unwrap();
             assert!(state.session.is_some(), "async cleanup has not run");
@@ -504,11 +612,11 @@ mod tests {
     fn reuse_rejects_queued_and_in_flight_updates_under_the_old_epoch() {
         let output = Mutex::new(SceneOutput::default());
         let first = open(&output, 1);
-        assert!(accepts_pending_update(&output, first.epoch).unwrap());
+        assert!(accepts(&output, first.epoch));
         let reopened_epoch = reopen_presented_viewer(&output, &first, vec![2], || Ok(())).unwrap();
         assert_ne!(first.epoch, reopened_epoch);
-        assert!(!accepts_pending_update(&output, first.epoch).unwrap());
-        assert!(accepts_pending_update(&output, reopened_epoch).unwrap());
+        assert!(!accepts(&output, first.epoch));
+        assert!(accepts(&output, reopened_epoch));
         let mut state = output.lock().unwrap();
         assert!(!state.update(first.epoch, vec![3]).unwrap());
         assert_eq!(state.frame(0).unwrap(), vec![2, 0, 0, 0, 2]);

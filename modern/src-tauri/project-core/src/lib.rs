@@ -15,6 +15,7 @@ pub mod word;
 pub use capture_batches::{
     CaptureBatchFrame, CaptureBatchReceipt, CaptureBatchRoute, CaptureBatchSummary,
 };
+pub use capture_control_preferences::CaptureControlPreferenceSnapshot;
 pub use capture_profiles::{CaptureProfile, CaptureProfileRevision, CaptureRegion};
 pub use scenes::SceneRevision;
 

@@ -2,7 +2,8 @@
 
 use crate::{Project, UiResult, background, hotkey};
 use aitsnap_project_core::{
-    Workspace, capture_profiles::is_capture_profile_id, legacy::LegacySettingsSource,
+    CaptureControlPreferenceSnapshot, Workspace, capture_profiles::is_capture_profile_id,
+    legacy::LegacySettingsSource,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -64,8 +65,8 @@ impl LegacyPreferenceSources {
 pub(crate) struct LegacyPreferenceChange<T> {
     pub(crate) before: T,
     pub(crate) after: T,
-    before_source: Option<LegacySettingsSource>,
-    after_source: LegacySettingsSource,
+    pub(crate) before_source: Option<LegacySettingsSource>,
+    pub(crate) after_source: LegacySettingsSource,
 }
 
 impl<T: Copy + PartialEq> LegacyPreferenceChange<T> {
@@ -901,9 +902,38 @@ pub struct LegacyRollbackReceipt {
     startup: Option<bool>,
 }
 
+pub(crate) fn prepare_legacy_rollback(
+    app: &AppHandle,
+    reviewed: &str,
+) -> UiResult<(LegacyPreferenceRollback, CaptureControlPreferenceSnapshot)> {
+    let expected = reviewed.parse::<u64>().map_err(|_| "设置版本无效。")?;
+    let state = app.state::<Chrome>();
+    let runtime = state.runtime()?;
+    if expected != runtime.revision {
+        return Err("设置已更新。请重新核对撤回内容。".into());
+    }
+    runtime.ensure_editable()?;
+    let rollback = runtime
+        .preferences
+        .available_legacy_rollback()
+        .cloned()
+        .ok_or("上次迁移已撤回，或相关设置已更改。")?;
+    let (snapshot, mut on_disk) = app
+        .state::<Project>()
+        .workspace
+        .snapshot_capture_control_preferences::<Preferences>(expected)
+        .map_err(|error| error.to_string())?;
+    on_disk.normalize()?;
+    if on_disk != runtime.preferences {
+        return Err("磁盘设置已更改。请重新打开工作区后核对。".into());
+    }
+    Ok((rollback, snapshot))
+}
+
 pub(crate) fn apply_legacy_rollback(
     app: &AppHandle,
     reviewed: &str,
+    snapshot: &CaptureControlPreferenceSnapshot,
     confirmed: bool,
 ) -> UiResult<Option<LegacyRollbackReceipt>> {
     let expected = reviewed.parse::<u64>().map_err(|_| "设置版本无效。")?;
@@ -920,7 +950,7 @@ pub(crate) fn apply_legacy_rollback(
     let revision = app
         .state::<Project>()
         .workspace
-        .save_capture_control_preferences(expected, &preferences)
+        .save_capture_control_preferences_checked(snapshot, &preferences)
         .map_err(|error| error.to_string())?;
     runtime.preferences = preferences;
     runtime.revision = revision;

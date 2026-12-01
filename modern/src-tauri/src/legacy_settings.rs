@@ -2,7 +2,7 @@
 
 use crate::{
     Project, UiResult, background,
-    chrome::{self, LegacyPreferenceTarget},
+    chrome::{self, LegacyPreferenceRollback, LegacyPreferenceTarget},
 };
 use aitsnap_capture_core::{Display, displays};
 use aitsnap_project_core::{
@@ -190,6 +190,64 @@ pub async fn preview_legacy_rollback(
     background(move || chrome::legacy_preference_target(&app)).await
 }
 
+fn rollback_origin(source: Option<&LegacySettingsSource>) -> UiResult<String> {
+    let Some(source) = source else {
+        return Ok("无归档来源".into());
+    };
+    let sequence = source
+        .archive
+        .strip_prefix("document-")
+        .and_then(|name| name.strip_suffix(".json"));
+    if !sequence
+        .is_some_and(|digits| digits.len() == 4 && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        || source.sha256.len() != 64
+        || !source
+            .sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || !(1..=6).contains(&source.schema_version)
+    {
+        return Err("设置中的归档来源格式不受支持，无法确认撤回。".into());
+    }
+    Ok(format!(
+        "{}（schema {}，SHA-256 {}）",
+        source.archive, source.schema_version, source.sha256
+    ))
+}
+
+fn rollback_description(revision: &str, rollback: &LegacyPreferenceRollback) -> UiResult<String> {
+    let mut fields = Vec::new();
+    if let Some(startup) = &rollback.startup {
+        let placement = |hidden| {
+            if hidden {
+                "进入通知区域"
+            } else {
+                "显示工作台"
+            }
+        };
+        fields.push(format!(
+            "启动显示：{} → {}\n当前归档来源：{}\n恢复归档来源：{}",
+            placement(startup.after),
+            placement(startup.before),
+            rollback_origin(Some(&startup.after_source))?,
+            rollback_origin(startup.before_source.as_ref())?,
+        ));
+    }
+    if let Some(rate) = &rollback.preview_rate {
+        fields.push(format!(
+            "手动实时预览默认速度：{} → {} 帧/秒\n当前归档来源：{}\n恢复归档来源：{}",
+            rate.after,
+            rate.before,
+            rollback_origin(Some(&rate.after_source))?,
+            rollback_origin(rate.before_source.as_ref())?,
+        ));
+    }
+    Ok(format!(
+        "工作区设置修订 {revision}\n\n{}",
+        fields.join("\n\n")
+    ))
+}
+
 #[tauri::command]
 pub async fn rollback_legacy_preferences(
     app: AppHandle,
@@ -198,40 +256,13 @@ pub async fn rollback_legacy_preferences(
 ) -> UiResult<Option<chrome::LegacyRollbackReceipt>> {
     owned(&window)?;
     background(move || {
-        let target = chrome::legacy_preference_target(&app)?;
-        if target.revision != revision {
-            return Err("设置已更新。请重新核对撤回内容。".into());
-        }
-        let rollback = target
-            .rollback
-            .ok_or("上次迁移已撤回，或相关设置已更改。")?;
-        let mut fields = Vec::new();
-        if let Some(startup) = rollback.startup {
-            let placement = |hidden| {
-                if hidden {
-                    "进入通知区域"
-                } else {
-                    "显示工作台"
-                }
-            };
-            fields.push(format!(
-                "启动显示：{} → {}",
-                placement(startup.after),
-                placement(startup.before)
-            ));
-        }
-        if let Some(rate) = rollback.preview_rate {
-            fields.push(format!(
-                "手动实时预览默认速度：{} → {} 帧/秒",
-                rate.after, rate.before
-            ));
-        }
+        let (rollback, snapshot) = chrome::prepare_legacy_rollback(&app, &revision)?;
         let approved = confirm(
             &window,
             "确认撤回旧设置迁移",
-            format!("工作区设置修订 {}\n\n{}", revision, fields.join("\n"),),
+            rollback_description(&revision, &rollback)?,
         );
-        chrome::apply_legacy_rollback(&app, &revision, approved)
+        chrome::apply_legacy_rollback(&app, &revision, &snapshot, approved)
     })
     .await
 }
@@ -268,4 +299,50 @@ pub async fn save_legacy_capture_profile(
         project.workspace.save_legacy_capture_profile(&source, index, displays)
             .map(Some).map_err(|error| error.to_string())
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chrome::LegacyPreferenceChange;
+
+    #[test]
+    fn rollback_confirmation_explains_provenance_even_with_equal_values() {
+        let prior = LegacySettingsSource {
+            archive: "document-0001.json".into(),
+            sha256: "a".repeat(64),
+            schema_version: 5,
+        };
+        let current = LegacySettingsSource {
+            archive: "document-0002.json".into(),
+            sha256: "b".repeat(64),
+            schema_version: 6,
+        };
+        let rollback = LegacyPreferenceRollback {
+            startup: None,
+            preview_rate: Some(LegacyPreferenceChange {
+                before: 2,
+                after: 2,
+                before_source: Some(prior.clone()),
+                after_source: current,
+            }),
+        };
+        let text = rollback_description("7", &rollback).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "工作区设置修订 7\n\n手动实时预览默认速度：2 → 2 帧/秒\n当前归档来源：document-0002.json（schema 6，SHA-256 {}）\n恢复归档来源：document-0001.json（schema 5，SHA-256 {}）",
+                "b".repeat(64),
+                "a".repeat(64),
+            )
+        );
+        assert_eq!(rollback_origin(None).unwrap(), "无归档来源");
+        assert!(
+            rollback_origin(Some(&LegacySettingsSource {
+                archive: "document-xx\n.json".into(),
+                ..prior
+            }))
+            .is_err()
+        );
+    }
 }
