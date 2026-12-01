@@ -189,14 +189,14 @@ impl CaptureBatchReceipt {
 }
 
 fn segment(
-    root: &storage::Directory,
+    root: &Arc<storage::Directory>,
     index: u64,
     create: bool,
 ) -> Result<Arc<storage::Directory>, ProjectError> {
     root.child(OsStr::new(&format!("{index:016x}")), create)
 }
 
-fn has_segment(root: &storage::Directory, index: u64) -> Result<bool, ProjectError> {
+fn has_segment(root: &Arc<storage::Directory>, index: u64) -> Result<bool, ProjectError> {
     match segment(root, index, false) {
         Ok(_) => Ok(true),
         Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -206,7 +206,7 @@ fn has_segment(root: &storage::Directory, index: u64) -> Result<bool, ProjectErr
 
 // Writers under history.lock create dense, append-only segments. Finding the
 // last segment takes logarithmic probes and needs no replaceable index file.
-fn last_segment(root: &storage::Directory) -> Result<u64, ProjectError> {
+fn last_segment(root: &Arc<storage::Directory>) -> Result<u64, ProjectError> {
     let mut lower = 0u64;
     let mut upper = 1u64;
     while has_segment(root, upper)? {
