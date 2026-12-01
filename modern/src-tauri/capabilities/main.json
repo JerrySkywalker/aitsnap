@@ -5,6 +5,8 @@
     "main"
   ],
   "permissions": [
-    "core:default"
-  ]
+    "core:default",
+    "snap-local-commands"
+  ],
+  "local": true
 }

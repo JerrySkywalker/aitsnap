@@ -36,6 +36,14 @@ async fn background<T: Send + 'static>(
 }
 
 fn front(app: &AppHandle) {
+    let project = app.try_state::<Project>();
+    let _foreground_permission = match project.as_ref() {
+        Some(state) => match state.capture.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => return,
+        },
+        None => None,
+    };
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -52,7 +60,7 @@ struct CaptureOptions {
 }
 
 #[tauri::command]
-fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> {
+async fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> {
     let current = displays().map_err(|e| e.to_string())?;
     *state.layout.lock().map_err(|_| "显示布局当前不可用。")? = current.clone();
     Ok(CaptureOptions {
@@ -131,8 +139,18 @@ async fn capture_selected(
 }
 
 #[tauri::command]
-async fn copy_latest_capture(app: AppHandle) -> UiResult<()> {
+async fn copy_latest_capture(app: AppHandle, window: WebviewWindow) -> UiResult<()> {
     background(move || {
+        let answer = MessageDialog::new()
+            .set_parent(&window)
+            .set_title("确认复制截图")
+            .set_description("将本次截图写入本机剪贴板。")
+            .set_buttons(MessageButtons::YesNo)
+            .show();
+        if answer != MessageDialogResult::Yes {
+            return Err("已取消复制。".into());
+        }
+
         let state = app.state::<Project>();
         let image = state.latest.lock().map_err(|_| "截图当前不可用。")?;
         copy_to_clipboard(image.as_ref().ok_or("请先截取当前会话中的图像。")?)
@@ -219,13 +237,10 @@ fn arguments() -> Result<Option<PathBuf>, std::io::Error> {
     if flag != "--workspace-dir" || args.next().is_some() {
         return Err(diagnostic());
     }
-    let path = path
-        .filter(|candidate| candidate.is_absolute() && candidate.is_dir())
-        .ok_or_else(diagnostic)?;
-    if path.to_string_lossy().starts_with(r"\\") {
-        return Err(diagnostic());
-    }
-    Ok(Some(path))
+    Ok(Some(
+        path.filter(|candidate| candidate.is_absolute())
+            .ok_or_else(diagnostic)?,
+    ))
 }
 
 fn main() {
@@ -238,13 +253,12 @@ fn main() {
     };
     let result = tauri::Builder::default()
         .setup(move |app| {
-            let root = override_path
-                .clone()
-                .unwrap_or(app.path().app_local_data_dir()?);
-            if !root.exists() {
-                std::fs::create_dir_all(&root)?;
-            }
-            let workspace = Workspace::open(root)?;
+            let allow_create = override_path.is_none();
+            let root = match &override_path {
+                Some(path) => path.clone(),
+                None => app.path().app_local_data_dir()?,
+            };
+            let workspace = Workspace::ensure_root(root, allow_create)?;
             let show = MenuItem::with_id(app, "show", "打开 AITSnap Modern", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
