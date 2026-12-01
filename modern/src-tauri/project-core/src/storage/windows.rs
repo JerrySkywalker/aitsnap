@@ -42,6 +42,9 @@ use windows_sys::{
     },
 };
 
+#[path = "windows/report_destination.rs"]
+pub(in crate::storage) mod report_destination;
+
 const DIRECTORY_ACCESS: u32 = FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
 const NORMAL_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 const MAX_NAME_UNITS: usize = 255;

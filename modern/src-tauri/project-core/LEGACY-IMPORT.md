@@ -1,6 +1,6 @@
 # AITSnap Modern legacy import
 
-Build the Windows migration executable from the public project-core directory.
+The Windows x64 candidate includes the legacy migration executable. To build it from the public project-core directory, use the following command.
 
 ```powershell
 cargo build --release --locked --features legacy-import --bin aitsnap-legacy-import
@@ -20,4 +20,8 @@ Legacy paths, report jobs and hotkeys are retained as data. The importer grants 
 
 The importer stages a new workspace on the selected local volume. Existing destinations stay intact. If an import fails after staging begins, the requested output is absent and a workspace named `.aitsnap-import-pending-…` is retained for inspection. The prior source documents and images remain unchanged. One request accepts up to 64 documents and 512 MiB of archived input; the Modern image limits remain in effect.
 
-[Legacy scene contract](../../../docs/contracts/scene-template.schema.json) · [Capture batch contract](../../../docs/contracts/capture-batch.schema.json) · [Image decoder](https://docs.rs/image/0.25.8/image/struct.ImageReader.html)
+[Legacy scene contract](https://github.com/JerrySkywalker/aitsnap/blob/b855729024f7ae8c96d4fed09dc16a00ce62435b/docs/contracts/scene-template.schema.json) · [Capture batch contract](https://github.com/JerrySkywalker/aitsnap/blob/b855729024f7ae8c96d4fed09dc16a00ce62435b/docs/contracts/capture-batch.schema.json) · [Image decoder](https://docs.rs/image/0.25.8/image/struct.ImageReader.html)
+
+## 迁移说明
+
+从候选安装目录或便携包解压目录运行 aitsnap-legacy-import.exe。参数只接受显式选定的旧文件。新工作区应放在已存在的本机目录下，并使用新的名称。迁移后先检查旧文件与导入文件的摘要，再用 aitsnap-modern --workspace-dir 打开新工作区。原始文件会保留，历史路径和 Word 作业需要在新版界面重新确认才能使用。失败时可在父目录检查 .aitsnap-import-pending-…，然后选择一个新目录重试。

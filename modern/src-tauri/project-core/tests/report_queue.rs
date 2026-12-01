@@ -229,3 +229,311 @@ fn rejects_changed_source_and_document_before_the_adapter_mutates() {
     ));
     assert_eq!(adapter.calls, 0);
 }
+
+struct RecoveringAdapter {
+    save_calls: usize,
+    inspections: usize,
+    image_digests: Vec<String>,
+}
+
+impl WordAdapter for RecoveringAdapter {
+    fn preflight(&mut self, _: &ReportJob) -> Result<(), WordPreflightFailure> {
+        Ok(())
+    }
+
+    fn save_and_verify(
+        &mut self,
+        prepared: PreparedReport<'_>,
+    ) -> Result<WordCommit, WordMutationFailure> {
+        self.save_calls += 1;
+        self.image_digests = prepared
+            .items
+            .iter()
+            .map(|image| sha256(&image.png))
+            .collect();
+        assert_eq!(prepared.items[0].caption, "original");
+        assert_eq!(prepared.items[1].caption, "scene");
+        let candidate = format!("fixture committed marker {}", prepared.marker).into_bytes();
+        prepared.record_output(&sha256(&candidate)).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&prepared.job.target)
+            .unwrap();
+        file.write_all(&candidate).unwrap();
+        file.sync_all().unwrap();
+        // Model a missing acknowledgement after the exact staged bytes were published.
+        Err(WordMutationFailure::Unverified)
+    }
+
+    fn inspect(
+        &mut self,
+        job: &ReportJob,
+        bytes: &[u8],
+    ) -> Result<WordCommit, WordMutationFailure> {
+        self.inspections += 1;
+        if bytes != format!("fixture committed marker {}", job.marker()).as_bytes() {
+            return Err(WordMutationFailure::Unverified);
+        }
+        Ok(WordCommit {
+            marker: job.marker(),
+            document_sha256: sha256(bytes),
+        })
+    }
+}
+
+#[test]
+fn uncertain_publication_recovers_exact_ordered_report_without_replay() {
+    use aitsnap_project_core::{
+        Layer, Scene,
+        word::{ReportInput, ReportLayout},
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let original = workspace
+        .ingest_rgba(1, 1, &[255, 1, 2, 255], "synth")
+        .unwrap();
+    let scene = Scene {
+        width: 2,
+        height: 1,
+        layers: vec![Layer {
+            asset_id: original.id.clone(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        }],
+    };
+    let composite = workspace.render_png(&scene).unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = temporary.path().join("report.docx");
+    let other = temporary.path().join("other.docx");
+    let job = queue
+        .enqueue_items(
+            &[
+                ReportInput::Original {
+                    asset_id: original.id.clone(),
+                    caption: "original".into(),
+                },
+                ReportInput::Composite {
+                    scene,
+                    caption: "scene".into(),
+                },
+            ],
+            &target,
+            ReportMode::Create,
+            ReportLayout::Table,
+            "heading",
+        )
+        .unwrap();
+    let mut adapter = RecoveringAdapter {
+        save_calls: 0,
+        inspections: 0,
+        image_digests: vec![],
+    };
+    assert!(
+        queue
+            .execute_selected(&job.id, &other, &mut adapter)
+            .is_err()
+    );
+    assert_eq!(adapter.save_calls, 0);
+    assert_eq!(
+        queue
+            .execute_selected(&job.id, &target, &mut adapter)
+            .unwrap()
+            .state,
+        ReportState::Uncertain
+    );
+    let unchanged = fs::read(&target).unwrap();
+    assert_eq!(adapter.image_digests, [original.sha256, sha256(&composite)]);
+    assert!(
+        queue
+            .execute_selected(&job.id, &target, &mut adapter)
+            .is_err()
+    );
+    assert!(queue.resolve(&job.id, &other, &mut adapter).is_err());
+
+    fs::write(&target, b"edited after dispatch").unwrap();
+    assert_eq!(
+        queue.resolve(&job.id, &target, &mut adapter).unwrap().state,
+        ReportState::Uncertain
+    );
+    assert_eq!(adapter.inspections, 0);
+    fs::write(&target, &unchanged).unwrap();
+    assert_eq!(
+        queue.resolve(&job.id, &target, &mut adapter).unwrap().state,
+        ReportState::Committed
+    );
+    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::Committed);
+    assert!(queue.resolve(&job.id, &target, &mut adapter).is_err());
+    assert_eq!(adapter.inspections, 1);
+    assert_eq!(adapter.save_calls, 1);
+    assert_eq!(fs::read(&target).unwrap(), unchanged);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_append_holds_original_and_retains_exact_recovery_copy() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let original = workspace
+        .ingest_rgba(1, 1, &[255, 1, 2, 255], "synth")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = temporary.path().join("report.docx");
+    fs::write(&target, b"original bytes").unwrap();
+    let job = queue
+        .enqueue(&original.id, &target, ReportMode::Append, "")
+        .unwrap();
+    let held = job.reserve_destination().unwrap();
+    assert_eq!(held.original_bytes().unwrap().unwrap(), b"original bytes");
+    assert!(fs::OpenOptions::new().write(true).open(&target).is_err());
+    assert!(fs::rename(&target, temporary.path().join("other.docx")).is_err());
+    held.publish(b"verified synthetic output").unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"verified synthetic output");
+    assert_eq!(
+        fs::read(temporary.path().join(job.backup_name().unwrap())).unwrap(),
+        b"original bytes"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rejects_same_byte_replacement_and_creation_collision() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let original = workspace
+        .ingest_rgba(1, 1, &[255, 1, 2, 255], "synth")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = temporary.path().join("report.docx");
+    fs::write(&target, b"original").unwrap();
+    let append = queue
+        .enqueue(&original.id, &target, ReportMode::Append, "")
+        .unwrap();
+    fs::rename(&target, temporary.path().join("renamed.docx")).unwrap();
+    fs::write(&target, b"original").unwrap();
+    assert!(append.reserve_destination().is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+
+    let absent = temporary.path().join("new.docx");
+    let create = queue
+        .enqueue(&original.id, &absent, ReportMode::Create, "")
+        .unwrap();
+    let reserve = create.reserve_destination().unwrap();
+    fs::write(&absent, b"another process created this").unwrap();
+    assert!(reserve.publish(b"do not overwrite").is_err());
+    assert_eq!(fs::read(&absent).unwrap(), b"another process created this");
+}
+#[cfg(windows)]
+#[test]
+fn windows_report_append_preserves_security_stream_by_refusing_to_copy() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[1, 2, 3, 255], "synthetic")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = temporary.path().join("synthetic.docx");
+    let mut stream = target.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    fs::write(&target, b"synthetic primary").unwrap();
+    fs::write(&stream, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    let job = queue
+        .enqueue(&asset.id, &target, ReportMode::Append, "")
+        .unwrap();
+    assert!(job.reserve_destination().is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"synthetic primary");
+    assert_eq!(
+        fs::read(&stream).unwrap(),
+        b"[ZoneTransfer]\r\nZoneId=3\r\n"
+    );
+    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::Queued);
+}
+
+#[test]
+fn daily_route_survives_restart_and_cancelled_reports_cannot_start() {
+    use aitsnap_project_core::word::{ReportInput, ReportLayout};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[1, 2, 3, 255], "synthetic")
+        .unwrap();
+    let input = [ReportInput::Original {
+        asset_id: asset.id,
+        caption: "caption".into(),
+    }];
+    let target = temporary.path().join("daily-fixture.docx");
+    let unrelated = temporary.path().join("unrelated.docx");
+    let date = "2026-12-01";
+    let queue = workspace.report_queue().unwrap();
+    let create = |queue: &aitsnap_project_core::word::ReportQueue, path: &std::path::Path| {
+        queue.enqueue_daily_items(
+            &input,
+            path,
+            ReportMode::Create,
+            ReportLayout::Inline,
+            "",
+            date,
+        )
+    };
+    let cancelled = create(&queue, &target).unwrap();
+    assert!(queue.daily_target(date).is_err());
+    assert!(queue.archive(&cancelled.id).is_err());
+    queue.cancel(&cancelled.id).unwrap();
+    queue.cancel(&cancelled.id).unwrap();
+    queue.archive(&cancelled.id).unwrap();
+    let mut worker = SyntheticAdapter::at(temporary.path().join("report-queue"));
+    assert!(
+        queue
+            .execute_selected(&cancelled.id, &target, &mut worker)
+            .is_err()
+    );
+    assert_eq!(worker.calls, 0);
+    assert!(!target.exists());
+    drop(queue);
+    let queue = Workspace::open(temporary.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    let status = queue.status(&cancelled.id).unwrap();
+    assert_eq!(status.state, ReportState::Cancelled);
+    assert!(status.archived);
+    assert_eq!(
+        queue.daily_target(date).unwrap(),
+        Some((target.clone(), ReportMode::Create))
+    );
+    assert!(create(&queue, &unrelated).is_err());
+    let second = create(&queue, &target).unwrap();
+    let committed = queue
+        .execute_selected(&second.id, &target, &mut worker)
+        .unwrap();
+    assert_eq!(committed.state, ReportState::Committed);
+    queue.archive(&second.id).unwrap();
+    let status = queue.status(&second.id).unwrap();
+    assert_eq!(status.commit, committed.commit);
+    assert!(status.archived);
+    let expected = Some((target.clone(), ReportMode::Append));
+    assert_eq!(queue.daily_target(date).unwrap(), expected);
+    let append = queue
+        .enqueue_daily_items(
+            &input,
+            &target,
+            ReportMode::Append,
+            ReportLayout::Table,
+            "",
+            date,
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .execute_selected(&append.id, &target, &mut worker)
+            .unwrap()
+            .state,
+        ReportState::Committed
+    );
+    assert_eq!(worker.calls, 2);
+    assert!(!unrelated.exists());
+    assert!(queue.daily_target("2026-13-03").is_err());
+}

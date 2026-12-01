@@ -20,6 +20,9 @@ mod platform;
 
 pub use platform::Directory;
 
+#[cfg(windows)]
+pub(crate) mod report_target;
+
 pub fn sha256(bytes: &[u8]) -> String {
     const HEX: &[u8] = b"0123456789abcdef";
     let mut result = String::with_capacity(64);

@@ -3,6 +3,15 @@
 
 mod hotkey;
 
+#[cfg(windows)]
+mod word_docx;
+#[cfg(windows)]
+mod word_report;
+#[cfg(windows)]
+mod word_stage;
+#[cfg(windows)]
+mod word_worker;
+
 use aitsnap_capture_core::{
     Display, DisplayLayout, Rect, RgbaFrame, capture_rect_checked, copy_to_clipboard, displays,
 };
@@ -268,6 +277,10 @@ fn arguments() -> Result<Option<PathBuf>, std::io::Error> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if word_worker::is_worker() {
+        std::process::exit(word_worker::worker_main());
+    }
     let override_path = match arguments() {
         Ok(path) => path,
         Err(error) => {
@@ -316,7 +329,17 @@ fn main() {
             asset_entries,
             thumbnail,
             render_preview,
-            export_png
+            export_png,
+            #[cfg(windows)]
+            word_report::report_list,
+            #[cfg(windows)]
+            word_report::report_enqueue,
+            #[cfg(windows)]
+            word_report::report_execute,
+            #[cfg(windows)]
+            word_report::report_inspect,
+            #[cfg(windows)]
+            word_report::report_disposition,
         ])
         .build(tauri::generate_context!());
     match result {

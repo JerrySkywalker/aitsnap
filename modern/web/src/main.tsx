@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
+import { WordReportPane } from './WordReportPane';
 
 type Rect = { x:number; y:number; width:number; height:number };
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
@@ -183,6 +184,7 @@ function App() {
           <button type="button" className="primary" disabled={busy||!layers.length} onClick={save}>导出 PNG</button>
         </div>
       </section>
+      <WordReportPane asset={asset} scene={scene}/>
     </main>
     <footer role="status">{status}</footer>
   </>;

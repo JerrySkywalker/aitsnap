@@ -1,4 +1,4 @@
 [[permission]]
 identifier = "snap-local-commands"
 description = "Commands available to the bundled application window."
-commands.allow = ["capture_options", "capture_selected", "copy_latest_capture", "asset_entries", "thumbnail", "render_preview", "export_png"]
+commands.allow = ["capture_options", "capture_selected", "copy_latest_capture", "asset_entries", "thumbnail", "render_preview", "export_png", "report_list", "report_enqueue", "report_execute", "report_inspect", "report_disposition"]

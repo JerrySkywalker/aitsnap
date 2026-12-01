@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+
+type Asset = {id:string; context:string};
+type Scene = {width:number; height:number; layers:{assetId:string; x:number; y:number; width:number; height:number}[]};
+type ReportState = 'QUEUED' | 'PREPARED' | 'COMMITTED' | 'UNCERTAIN' | 'CANCELLED';
+type Mode = 'create' | 'append';
+type Layout = 'inline' | 'table';
+type Source = {kind:'original'; assetId:string; caption:string} | {kind:'composite'; scene:Scene; caption:string};
+type Picked = {id:number; source:Source; label:string};
+type Report = {
+  id:string; state:ReportState; fileName:string; itemCount:number; mode:Mode;
+  createdAtUnixMs:number; backupName:string|null; archived:boolean;
+};
+const stateText:Record<ReportState,string> = {QUEUED:'排队中', PREPARED:'处理中', COMMITTED:'已保存并核对', UNCERTAIN:'待核对', CANCELLED:'已取消'};
+const errorMessage = (error:unknown) => typeof error === 'string' ? error : '本机 Word 报告操作失败。';
+
+function dailyName() {
+  const today=new Date();
+  const two=(value:number)=>String(value).padStart(2,'0');
+  return 'AITSnap-'+today.getFullYear()+'-'+two(today.getMonth()+1)+'-'+two(today.getDate())+'.docx';
+}
+
+export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
+  const [items,setItems]=useState<Picked[]>([]);
+  const [reports,setReports]=useState<Report[]>([]);
+  const [mode,setMode]=useState<Mode>('create');
+  const [layout,setLayout]=useState<Layout>('inline');
+  const [daily,setDaily]=useState(false);
+  const [heading,setHeading]=useState('');
+  const [status,setStatus]=useState('');
+  const [busy,setBusy]=useState(false);
+  const [includeArchived,setIncludeArchived]=useState(false);
+  const locked=useRef(false);
+  const nextId=useRef(0);
+
+  const run=async(operation:()=>Promise<void>)=>{
+    if(locked.current) return;
+    locked.current=true;
+    setBusy(true);
+    try { await operation(); }
+    catch(error) { setStatus(errorMessage(error)); }
+    finally { locked.current=false; setBusy(false); }
+  };
+  const refresh=async()=>{setReports(await invoke<Report[]>('report_list',{includeArchived}));};
+  useEffect(()=>{
+    let live=true;
+    void invoke<Report[]>('report_list',{includeArchived}).then(rows=>{if(live)setReports(rows);})
+      .catch(error=>{if(live)setStatus(errorMessage(error));});
+    return ()=>{live=false;};
+  },[includeArchived]);
+  const add=(source:Source,label:string)=>{
+    const id=nextId.current++;
+    setItems(previous=>previous.length<16?[...previous,{id,source,label}]:previous);
+  };
+  const move=(index:number,step:number)=>{
+    const target=index+step;
+    if(target<0||target>=items.length)return;
+    const moved=[...items];
+    [moved[index],moved[target]]=[moved[target],moved[index]];
+    setItems(moved);
+  };
+  const enqueue=()=>void run(async()=>{
+    const result=await invoke<Report|null>('report_enqueue',{
+      mode,layout,heading,items:items.map(item=>item.source),dailyName:daily?dailyName():null,
+    });
+    if(result){
+      setItems([]);
+      await refresh();
+      setStatus('报告已排队，请重新选择同一目标执行。');
+    }else{
+      setStatus('已取消选择。');
+    }
+  });
+  const execute=(report:Report)=>void run(async()=>{
+    const result=await invoke<Report|null>(report.state==='QUEUED'?'report_execute':'report_inspect',{id:report.id});
+    await refresh();
+    setStatus(result?result.fileName+' · '+stateText[result.state]+'。':'已取消。');
+  });
+
+  const disposition=(report:Report,archive:boolean)=>void run(async()=>{
+    const confirmed=await invoke<boolean>('report_disposition',{id:report.id,archive});
+    if(confirmed){
+      await refresh();
+      setStatus(archive?'报告记录已归档。':'已取消排队报告。');
+    }
+  });
+
+  return <section className="pane word-report" aria-label="Word 报告">
+    <h2>Word 报告</h2>
+    <div className="actions">
+      <button type="button" disabled={busy||!asset||items.length>=16}
+        onClick={()=>asset&&add({kind:'original',assetId:asset.id,caption:asset.context},'所选原图')}>添加原图</button>
+      <button type="button" disabled={busy||!scene.layers.length||items.length>=16}
+        onClick={()=>add({kind:'composite',scene:structuredClone(scene),caption:''},'当前场景')}>添加合成图</button>
+    </div>
+    {!!items.length&&<ol className="layers">
+      {items.map(({id,label,source},i)=><li key={id}>
+        <div>
+          <strong>{label}</strong>
+          <button type="button" disabled={busy||i===0} onClick={()=>move(i,-1)}>上移</button>
+          <button type="button" disabled={busy||i===items.length-1} onClick={()=>move(i,1)}>下移</button>
+          <button type="button" disabled={busy} onClick={()=>setItems(items.filter(item=>item.id!==id))}>移除</button>
+        </div>
+        <label>图片说明<input maxLength={256} disabled={busy} value={source.caption}
+          onChange={event=>setItems(items.map(item=>item.id===id
+            ? {...item,source:{...item.source,caption:event.target.value}}:item))}/></label>
+      </li>)}
+    </ol>}
+    <label>报告标题<input maxLength={256} disabled={busy} value={heading} onChange={event=>setHeading(event.target.value)}/></label>
+    <div className="actions">
+      <label>保存方式 <select disabled={busy} value={mode} onChange={event=>setMode(event.target.value as Mode)}>
+        <option value="create">创建文档</option><option value="append">追加到文档</option>
+      </select></label>
+      <label>排版 <select disabled={busy} value={layout} onChange={event=>setLayout(event.target.value as Layout)}>
+        <option value="inline">单列图片</option><option value="table">两列表格</option>
+      </select></label>
+      <label><input type="checkbox" checked={daily} disabled={busy} onChange={event=>setDaily(event.target.checked)}/> 使用每日报告目标</label>
+    </div>
+    <div className="actions">
+      <button type="button" className="primary" disabled={busy||!items.length} onClick={enqueue}>选择 DOCX 并排队</button>
+      <button type="button" disabled={busy} onClick={()=>void run(refresh)}>刷新报告队列</button>
+      <label><input type="checkbox" disabled={busy} checked={includeArchived}
+        onChange={event=>setIncludeArchived(event.target.checked)}/> 显示已归档记录</label>
+    </div>
+    {!!reports.length&&<ul className="layers">
+      {reports.map(report=><li key={report.id}>
+        <div>
+          <strong>{report.fileName}</strong>
+          <span>{stateText[report.state]} · {report.itemCount} 张</span>
+          {(report.state==='QUEUED'||report.state==='UNCERTAIN')&&
+            <button type="button" disabled={busy} onClick={()=>execute(report)}>
+              {report.state==='QUEUED'?'执行报告':'只读核对'}
+            </button>}
+          {report.state==='QUEUED'&&<button type="button" disabled={busy}
+            onClick={()=>disposition(report,false)}>取消排队</button>}
+          {!report.archived&&(report.state==='COMMITTED'||report.state==='CANCELLED')&&
+            <button type="button" disabled={busy} onClick={()=>disposition(report,true)}>归档记录</button>}
+          {report.archived&&<span>已归档</span>}
+        </div>
+        {report.backupName&&<small>追加恢复副本名称（若已生成）{report.backupName}</small>}
+      </li>)}
+    </ul>}
+    <p className="hint" role="status">{status}</p>
+  </section>;
+}

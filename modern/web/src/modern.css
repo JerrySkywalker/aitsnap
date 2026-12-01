@@ -40,3 +40,6 @@ footer { border-top:1px solid #3e536b; padding:10px 20px; color:#cadef0; min-hei
   main { grid-template-columns:1fr; }
   .scene { border-left:0; border-top:1px solid #3e536b; }
 }
+
+.word-report { grid-column:1/-1; }
+.word-report small { overflow-wrap:anywhere; }

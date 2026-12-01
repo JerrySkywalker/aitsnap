@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "aitsnap-modern"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 edition = "2024"
 publish = false
 license = "Apache-2.0"
@@ -22,11 +22,24 @@ serde = { version = "=1.0.229", features = ["derive"] }
 tauri = { version = "=2.13.0", features = ["tray-icon"] }
 
 [target.'cfg(windows)'.dependencies]
+getrandom = "=0.4.3"
+quick-xml = "=0.42.0"
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate-flate2", "flate2"] }
 windows-sys = { version = "=0.61.2", features = [
-  "Win32_Foundation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]
+cc = "=1.12.0"
 tauri-build = "=2.8.0"
 
 [profile.release]

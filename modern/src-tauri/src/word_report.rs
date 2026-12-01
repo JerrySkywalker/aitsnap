@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Native report selection, bounded Word dispatch, and handle-bound publication.
+
+use crate::{
+    Project, UiResult, background, word_docx,
+    word_worker::{self, ImageProof, Operation, Outcome, Request},
+};
+use aitsnap_project_core::{
+    ProjectError,
+    word::{
+        PreparedImage, PreparedReport, ReportInput, ReportJob, ReportLayout, ReportMode,
+        ReportQueue, ReportScratch, ReportState, ReportStatus, WordAdapter, WordCommit,
+        WordMutationFailure, WordPreflightFailure, report_digest,
+    },
+};
+use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
+use serde::Serialize;
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+const WORD_PREFLIGHT: Duration = Duration::from_secs(20);
+const WORD_SAVE: Duration = Duration::from_secs(90);
+
+struct StaAdapter {
+    scratch_parent: PathBuf,
+}
+
+impl StaAdapter {
+    fn invoke(
+        &self,
+        job: &ReportJob,
+        document: &[u8],
+        operation: Operation,
+        images: &[PreparedImage],
+    ) -> Result<Invocation, ()> {
+        let temporary = word_worker::new_stage(&self.scratch_parent).map_err(|_| ())?;
+        // Keep staging pinned for IPC. This handle drops before private cleanup.
+        let stage = ReportScratch::open(temporary.path()).map_err(|_| ())?;
+        stage
+            .publish(word_worker::DOCUMENT, document)
+            .map_err(|_| ())?;
+        let mut proof = Vec::with_capacity(images.len());
+        for (index, item) in images.iter().enumerate() {
+            stage
+                .publish(&word_worker::image_name(index), &item.png)
+                .map_err(|_| ())?;
+            proof.push(ImageProof {
+                sha256: report_digest(&item.png),
+                caption: item.caption.clone(),
+            });
+        }
+        let request = Request {
+            version: word_worker::PROTOCOL_VERSION,
+            nonce: word_worker::stage_name(stage.path()).ok_or(())?,
+            job_id: job.id.clone(),
+            operation,
+            marker: job.marker(),
+            fingerprint: job.fingerprint().map_err(|_| ())?,
+            document_sha256: report_digest(document),
+            layout: job.layout,
+            heading: job.heading.clone(),
+            images: proof,
+        };
+        let timeout = if operation == Operation::Publish {
+            WORD_SAVE
+        } else {
+            WORD_PREFLIGHT
+        };
+        let response = word_worker::dispatch(&stage, &request, timeout)?;
+        if response.outcome != Outcome::Complete {
+            return Ok(Invocation::Failed(response.outcome));
+        }
+        let digest = response.document_sha256.ok_or(())?;
+        let output = stage
+            .read(word_worker::DOCUMENT, word_worker::DOCUMENT_BYTES)
+            .map_err(|_| ())?;
+        if report_digest(&output) != digest
+            || (operation == Operation::Publish) == (request.document_sha256 == digest)
+        {
+            return Err(());
+        }
+        Ok(Invocation::Verified {
+            digest,
+            document: output,
+        })
+    }
+
+    fn document(original: Option<Vec<u8>>) -> Result<Vec<u8>, ()> {
+        match original {
+            Some(existing) => Ok(existing),
+            None => word_docx::blank_docx(),
+        }
+    }
+}
+
+enum Invocation {
+    Verified { digest: String, document: Vec<u8> },
+    Failed(Outcome),
+}
+
+fn preflight_file_error(error: ProjectError) -> WordPreflightFailure {
+    if matches!(
+        error,
+        ProjectError::Io(ref error)
+            if matches!(error.raw_os_error(), Some(32 | 33))
+    ) {
+        WordPreflightFailure::Busy
+    } else {
+        WordPreflightFailure::UnsupportedTarget
+    }
+}
+
+impl WordAdapter for StaAdapter {
+    fn preflight(&mut self, job: &ReportJob) -> Result<(), WordPreflightFailure> {
+        let held = job.reserve_destination().map_err(preflight_file_error)?;
+        let original = held.original_bytes().map_err(preflight_file_error)?;
+        let document =
+            Self::document(original).map_err(|_| WordPreflightFailure::UnsupportedTarget)?;
+        match self.invoke(job, &document, Operation::Check, &[]) {
+            Ok(Invocation::Verified { .. }) => Ok(()),
+            Ok(Invocation::Failed(Outcome::Busy)) => Err(WordPreflightFailure::Busy),
+            Ok(Invocation::Failed(Outcome::Unavailable)) | Err(()) => {
+                Err(WordPreflightFailure::Unavailable)
+            }
+            Ok(Invocation::Failed(_)) => Err(WordPreflightFailure::UnsupportedTarget),
+        }
+    }
+
+    fn save_and_verify(
+        &mut self,
+        prepared: PreparedReport<'_>,
+    ) -> Result<WordCommit, WordMutationFailure> {
+        let failed = WordMutationFailure::Unverified;
+        // Keep the selected original exclusive while the child works on its
+        // disposable copy. Word never receives that original path or handle.
+        let held = prepared.job.reserve_destination().map_err(|_| failed)?;
+        let original = held.original_bytes().map_err(|_| failed)?;
+        let document = Self::document(original).map_err(|_| failed)?;
+        let Invocation::Verified { digest, document } = self
+            .invoke(prepared.job, &document, Operation::Publish, prepared.items)
+            .map_err(|_| failed)?
+        else {
+            return Err(failed);
+        };
+        // A crash after publication can only upgrade from this exact digest,
+        // plus a fresh read-only Word marker inspection.
+        prepared.record_output(&digest).map_err(|_| failed)?;
+        held.publish(&document).map_err(|_| failed)?;
+        Ok(WordCommit {
+            marker: prepared.marker.into(),
+            document_sha256: digest,
+        })
+    }
+
+    fn inspect(&mut self, job: &ReportJob, doc: &[u8]) -> Result<WordCommit, WordMutationFailure> {
+        let failed = WordMutationFailure::Unverified;
+        let Invocation::Verified { digest, .. } = self
+            .invoke(job, doc, Operation::Inspect, &[])
+            .map_err(|_| failed)?
+        else {
+            return Err(failed);
+        };
+        Ok(WordCommit {
+            marker: job.marker(),
+            document_sha256: digest,
+        })
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("Word.docx")
+        .to_owned()
+}
+
+fn daily_date(name: &str) -> Option<&str> {
+    name.strip_prefix("AITSnap-")?.strip_suffix(".docx")
+}
+
+fn choose(window: &WebviewWindow, title: &str, mode: ReportMode, default: &str) -> Option<PathBuf> {
+    choose_at(window, title, mode, default, None)
+}
+
+fn choose_at(
+    window: &WebviewWindow,
+    title: &str,
+    mode: ReportMode,
+    default: &str,
+    parent: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut dialog = FileDialog::new()
+        .set_parent(window)
+        .set_title(title)
+        .add_filter("Word 文档", &["docx"])
+        .set_file_name(default);
+    if let Some(parent) = parent {
+        dialog = dialog.set_directory(parent);
+    }
+    match mode {
+        ReportMode::Append => dialog.pick_file(),
+        ReportMode::Create => dialog.save_file(),
+    }
+}
+
+fn confirm(window: &WebviewWindow, title: &str, summary: String) -> bool {
+    MessageDialog::new()
+        .set_parent(window)
+        .set_title(title)
+        .set_description(summary)
+        .set_buttons(MessageButtons::YesNo)
+        .show()
+        == MessageDialogResult::Yes
+}
+
+fn queue(app: &AppHandle) -> UiResult<ReportQueue> {
+    app.state::<Project>()
+        .workspace
+        .report_queue()
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportRow {
+    id: String,
+    state: ReportState,
+    file_name: String,
+    mode: ReportMode,
+    item_count: usize,
+    created_at_unix_ms: u64,
+    backup_name: Option<String>,
+    archived: bool,
+}
+
+fn row(status: ReportStatus) -> ReportRow {
+    let backup_name = matches!(
+        status.state,
+        ReportState::Committed | ReportState::Uncertain
+    )
+    .then(|| status.job.backup_name())
+    .flatten();
+    ReportRow {
+        file_name: file_label(&status.job.target),
+        id: status.job.id,
+        state: status.state,
+        mode: status.job.mode,
+        item_count: status.job.items.len().max(1),
+        created_at_unix_ms: status.job.created_at_unix_ms,
+        backup_name,
+        archived: status.archived,
+    }
+}
+
+#[tauri::command]
+pub async fn report_list(app: AppHandle, include_archived: bool) -> UiResult<Vec<ReportRow>> {
+    background(move || {
+        queue(&app)?
+            .list()
+            .map(|states| {
+                states
+                    .into_iter()
+                    .rev()
+                    .filter(|status| include_archived || !status.archived)
+                    .map(row)
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_disposition(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+    archive: bool,
+) -> UiResult<bool> {
+    background(move || {
+        let queue = queue(&app)?;
+        let status = queue.status(&id).map_err(|error| error.to_string())?;
+        let action = if archive {
+            "归档报告记录"
+        } else {
+            "取消排队报告"
+        };
+        if !confirm(
+            &window,
+            action,
+            format!("{}：{}", action, file_label(&status.job.target)),
+        ) {
+            return Ok(false);
+        }
+        let result = if archive {
+            queue.archive(&id)
+        } else {
+            queue.cancel(&id)
+        };
+        result.map(|()| true).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_enqueue(
+    app: AppHandle,
+    window: WebviewWindow,
+    mode: ReportMode,
+    layout: ReportLayout,
+    heading: String,
+    items: Vec<ReportInput>,
+    daily_name: Option<String>,
+) -> UiResult<Option<ReportRow>> {
+    background(move || {
+        if items.is_empty() || items.len() > 16 {
+            return Err("请选择 1 至 16 项报告图像。".into());
+        }
+        let queue = queue(&app)?;
+        let date = daily_name
+            .as_deref()
+            .map(|name| daily_date(name).ok_or(String::from("无效的每日报告日期。")))
+            .transpose()?;
+        let route = date
+            .map(|day| queue.daily_target(day))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
+        let known_target = route.as_ref().map(|(path, _)| path.as_path());
+        let mode = route.as_ref().map(|(_, mode)| *mode).unwrap_or(mode);
+        let suggested = known_target.map(file_label);
+        let name = suggested
+            .as_deref()
+            .or(daily_name.as_deref())
+            .unwrap_or("AITSnap.docx");
+        let Some(path) = choose_at(
+            &window,
+            "选择本机 Word 报告",
+            mode,
+            name,
+            known_target.and_then(Path::parent),
+        ) else {
+            return Ok(None);
+        };
+        let job = match date {
+            Some(day) => queue.enqueue_daily_items(&items, &path, mode, layout, &heading, day),
+            None => queue.enqueue_items(&items, path, mode, layout, &heading),
+        }
+        .map_err(|error| error.to_string())?;
+        Ok(Some(row(ReportStatus {
+            job,
+            state: ReportState::Queued,
+            commit: None,
+            archived: false,
+        })))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_execute(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> UiResult<Option<ReportRow>> {
+    background(move || {
+        let queue = queue(&app)?;
+        let status = queue.status(&id).map_err(|error| error.to_string())?;
+        if status.state != ReportState::Queued {
+            return Err("只有排队中的报告可以执行。".into());
+        }
+        let name = file_label(&status.job.target);
+        let Some(chosen) = choose(&window, "重新选择排队时的 DOCX", status.job.mode, &name)
+        else {
+            return Ok(None);
+        };
+        if !confirm(
+            &window,
+            "确认运行 Word 报告",
+            format!(
+                "请确认本机目标：{}\n队列将使用收录的图像。追加时会保存原文档恢复副本。",
+                file_label(&chosen)
+            ),
+        ) {
+            return Ok(None);
+        }
+        queue
+            .execute_selected(
+                &id,
+                &chosen,
+                &mut StaAdapter {
+                    scratch_parent: queue.staging_parent(),
+                },
+            )
+            .map(row)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_inspect(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> UiResult<Option<ReportRow>> {
+    background(move || {
+        let queue = queue(&app)?;
+        let status = queue.status(&id).map_err(|error| error.to_string())?;
+        if status.state != ReportState::Uncertain {
+            return Err("只有待核对的报告可以检查保存标记。".into());
+        }
+        let Some(chosen) = choose(
+            &window,
+            "选择同一份 DOCX 供只读核对",
+            ReportMode::Append,
+            &file_label(&status.job.target),
+        ) else {
+            return Ok(None);
+        };
+        queue
+            .resolve(
+                &id,
+                &chosen,
+                &mut StaAdapter {
+                    scratch_parent: queue.staging_parent(),
+                },
+            )
+            .map(row)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daily_suggestion_is_only_a_date_filename() {
+        assert_eq!(daily_date("AITSnap-2026-12-01.docx"), Some("2026-12-01"));
+        for name in [
+            "../AITSnap-2026-12-01.docx",
+            "AITSnap-2026-12-01.docm",
+            "AITSnap-2026-12-01.docx/extra",
+        ] {
+            assert_eq!(daily_date(name), None);
+        }
+    }
+
+    #[test]
+    fn preflight_sharing_error_is_retryable() {
+        let simulated = ProjectError::Io(std::io::Error::from_raw_os_error(32));
+        assert_eq!(preflight_file_error(simulated), WordPreflightFailure::Busy);
+    }
+}

@@ -3,7 +3,8 @@
 //! Durable report state for a caller-supplied Word worker. Nothing opens Office implicitly.
 
 use crate::{
-    Asset, ProjectError, Workspace, check_context, is_id, new_id, storage, timestamp, validate_id,
+    Asset, MAX_PNG_BYTES, ProjectError, Scene, Workspace, check_context, is_id, new_id, storage,
+    timestamp, validate_id,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +18,52 @@ use std::{
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_QUEUE_ENTRIES: usize = 10_000;
+const MAX_REPORT_ITEMS: usize = 16;
+const MAX_REPORT_PNG_BYTES: usize = 96 * 1024 * 1024;
+
+#[cfg(windows)]
+pub use crate::storage::report_target::{ReportBinding, ReportDestination, ReportScratch};
+
+/// Digest used for the host's staging protocol and durable output proof.
+pub fn report_digest(bytes: &[u8]) -> String {
+    storage::sha256(bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportLayout {
+    #[default]
+    Inline,
+    Table,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ReportInput {
+    Original { asset_id: String, caption: String },
+    Composite { scene: Scene, caption: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportItem {
+    pub asset_id: Option<String>,
+    pub sha256: String,
+    pub caption: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct PreparedImage {
+    pub png: Vec<u8>,
+    pub caption: String,
+    asset: Asset,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +79,8 @@ pub enum ReportState {
     Prepared,
     Committed,
     Uncertain,
+    Cancelled,
+    Archived,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +94,46 @@ pub struct ReportJob {
     pub original_target_sha256: Option<String>,
     pub caption: String,
     pub created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ReportItem>,
+    #[serde(default)]
+    pub layout: ReportLayout,
+    #[serde(default)]
+    pub heading: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_date: Option<String>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ReportBinding>,
+}
+
+impl ReportJob {
+    pub fn fingerprint(&self) -> Result<String, ProjectError> {
+        serde_json::to_vec(self)
+            .map(|data| storage::sha256(&data))
+            .map_err(|_| ProjectError::Integrity("Word report identity cannot be encoded"))
+    }
+
+    pub fn marker(&self) -> String {
+        marker_for(&self.id)
+    }
+
+    pub fn backup_name(&self) -> Option<String> {
+        (self.mode == ReportMode::Append).then(|| format!(".aitsnap-original-{}.docx", self.id))
+    }
+
+    #[cfg(windows)]
+    pub fn reserve_destination(&self) -> Result<ReportDestination, ProjectError> {
+        let binding = self.binding.as_ref().ok_or(ProjectError::Conflict(
+            "this previous report must be queued again with file identity",
+        ))?;
+        ReportDestination::open(
+            &self.target,
+            binding,
+            self.original_target_sha256.as_deref(),
+            self.backup_name().as_deref().unwrap_or_default(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +149,8 @@ pub struct ReportStatus {
     pub job: ReportJob,
     pub state: ReportState,
     pub commit: Option<WordCommit>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 pub struct PreparedReport<'a> {
@@ -67,6 +158,23 @@ pub struct PreparedReport<'a> {
     pub asset: &'a Asset,
     pub png: &'a [u8],
     pub marker: &'a str,
+    pub items: &'a [PreparedImage],
+    journal: &'a storage::Directory,
+}
+
+impl PreparedReport<'_> {
+    /// Record the verified candidate before the host touches the selected output name.
+    /// Recovery requires these exact saved bytes as well as a Word marker readback.
+    pub fn record_output(&self, document_sha256: &str) -> Result<(), ProjectError> {
+        validate_id(document_sha256)?;
+        self.journal.publish_json(
+            output_name(&self.job.id),
+            &WordCommit {
+                marker: self.marker.into(),
+                document_sha256: document_sha256.into(),
+            },
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +201,15 @@ pub trait WordAdapter {
         &mut self,
         report: PreparedReport<'_>,
     ) -> Result<WordCommit, WordMutationFailure>;
+
+    /// Inspect an immutable copy of the explicitly chosen document. Cannot replay a job.
+    fn inspect(
+        &mut self,
+        _job: &ReportJob,
+        _document: &[u8],
+    ) -> Result<WordCommit, WordMutationFailure> {
+        Err(WordMutationFailure::Unverified)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +225,8 @@ struct Event {
     state: ReportState,
     marker: String,
     commit: Option<WordCommit>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    recovered: bool,
 }
 
 impl ReportQueue {
@@ -129,24 +248,216 @@ impl ReportQueue {
         mode: ReportMode,
         caption: &str,
     ) -> Result<ReportJob, ProjectError> {
-        check_context(caption)?;
+        self.enqueue_items(
+            &[ReportInput::Original {
+                asset_id: asset_id.to_owned(),
+                caption: caption.to_owned(),
+            }],
+            target,
+            mode,
+            ReportLayout::Inline,
+            "",
+        )
+    }
+
+    /// Queue ordered originals and rendered scene snapshots using one native target choice.
+    pub fn enqueue_items(
+        &self,
+        input: &[ReportInput],
+        target: impl AsRef<Path>,
+        mode: ReportMode,
+        layout: ReportLayout,
+        heading: &str,
+    ) -> Result<ReportJob, ProjectError> {
+        self.enqueue_selected(input, target.as_ref(), mode, layout, heading, None)
+    }
+
+    /// The first explicitly chosen target for a date is retained in the journal.
+    pub fn enqueue_daily_items(
+        &self,
+        input: &[ReportInput],
+        target: &Path,
+        mode: ReportMode,
+        layout: ReportLayout,
+        heading: &str,
+        date: &str,
+    ) -> Result<ReportJob, ProjectError> {
+        check_daily_date(date)?;
+        self.enqueue_selected(input, target, mode, layout, heading, Some(date))
+    }
+
+    pub fn daily_target(&self, date: &str) -> Result<Option<(PathBuf, ReportMode)>, ProjectError> {
+        check_daily_date(date)?;
         let _guard = self.lock()?;
-        let (asset, _) = self.workspace.read_original(asset_id)?;
-        let selected = storage::checked_destination(target.as_ref(), "docx")?;
+        Ok(self
+            .daily_target_unlocked(date)?
+            .map(|(base, mode)| (base.target, mode)))
+    }
+
+    fn daily_target_unlocked(
+        &self,
+        date: &str,
+    ) -> Result<Option<(ReportJob, ReportMode)>, ProjectError> {
+        let entries = self.list_unlocked()?;
+        let mut reports = entries
+            .into_iter()
+            .filter(|status| status.job.daily_date.as_deref() == Some(date));
+        let Some(first) = reports.next() else {
+            return Ok(None);
+        };
+        let mut mode = match first.state {
+            ReportState::Committed => ReportMode::Append,
+            ReportState::Cancelled => first.job.mode,
+            _ => {
+                return Err(ProjectError::Conflict(
+                    "settle the previous report for this date before queuing another",
+                ));
+            }
+        };
+        for status in reports {
+            if !storage::same_local_path(&status.job.target, &first.job.target) {
+                return Err(ProjectError::Integrity(
+                    "daily report journal has conflicting targets",
+                ));
+            }
+            match status.state {
+                ReportState::Committed => mode = ReportMode::Append,
+                ReportState::Cancelled => (),
+                _ => {
+                    return Err(ProjectError::Conflict(
+                        "settle the previous report for this date before queuing another",
+                    ));
+                }
+            }
+        }
+        Ok(Some((first.job, mode)))
+    }
+
+    fn enqueue_selected(
+        &self,
+        input: &[ReportInput],
+        target: &Path,
+        mode: ReportMode,
+        layout: ReportLayout,
+        heading: &str,
+        daily_date: Option<&str>,
+    ) -> Result<ReportJob, ProjectError> {
+        check_context(heading)?;
+        if input.is_empty() || input.len() > MAX_REPORT_ITEMS {
+            return Err(ProjectError::Invalid(
+                "choose between 1 and 16 Word report images",
+            ));
+        }
+        let _guard = self.lock()?;
+        let selected = storage::checked_destination(target, "docx")?;
+        if let Some(date) = daily_date
+            && let Some((previous, expected)) = self.daily_target_unlocked(date)?
+        {
+            if mode != expected {
+                return Err(ProjectError::Conflict(
+                    "daily report mode differs from the journal",
+                ));
+            }
+            selected_target(&previous, target)?;
+        }
+        #[cfg(windows)]
+        let (binding, original_target_sha256) =
+            storage::report_target::snapshot_for(&selected, mode == ReportMode::Append)?;
+        #[cfg(not(windows))]
         let original_target_sha256 = target_snapshot(&selected, mode)?;
         let created_at_unix_ms = timestamp()?;
+        let id = new_id("word-report", created_at_unix_ms);
+        let mut items = Vec::with_capacity(input.len());
+        let mut snapshots = Vec::new();
+        let mut total = 0usize;
+        for (index, item) in input.iter().enumerate() {
+            let (item, png) = match item {
+                ReportInput::Original { asset_id, caption } => {
+                    check_context(caption)?;
+                    let (asset, png) = self.workspace.read_original(asset_id)?;
+                    (
+                        ReportItem {
+                            asset_id: Some(asset.id),
+                            sha256: asset.sha256,
+                            caption: caption.clone(),
+                            width: asset.width,
+                            height: asset.height,
+                        },
+                        png,
+                    )
+                }
+                ReportInput::Composite { scene, caption } => {
+                    check_context(caption)?;
+                    let png = self.workspace.render_png(scene)?;
+                    (
+                        ReportItem {
+                            asset_id: None,
+                            sha256: storage::sha256(&png),
+                            caption: caption.clone(),
+                            width: scene.width,
+                            height: scene.height,
+                        },
+                        png,
+                    )
+                }
+            };
+            total = bounded_png_total(total, png.len())?;
+            if item.asset_id.is_none() {
+                snapshots.push((image_name(&id, index), png));
+            }
+            items.push(item);
+        }
+        for (name, png) in snapshots {
+            self.directory.publish(OsStr::new(&name), &png)?;
+        }
+        let first = &items[0];
         let job = ReportJob {
-            id: new_id(asset_id, created_at_unix_ms),
-            asset_id: asset_id.to_owned(),
-            source_sha256: asset.sha256,
+            id,
+            asset_id: first.asset_id.as_ref().unwrap_or(&first.sha256).clone(),
+            source_sha256: first.sha256.clone(),
             target: selected.path(),
             mode,
             original_target_sha256,
-            caption: caption.to_owned(),
+            caption: first.caption.clone(),
             created_at_unix_ms,
+            items,
+            layout,
+            heading: heading.to_owned(),
+            daily_date: daily_date.map(str::to_owned),
+            #[cfg(windows)]
+            binding: Some(binding),
         };
         self.directory.publish_json(queued_name(&job.id), &job)?;
         Ok(job)
+    }
+
+    pub fn cancel(&self, job_id: &str) -> Result<(), ProjectError> {
+        let _guard = self.lock()?;
+        let status = self.read_status(job_id)?;
+        match status.state {
+            ReportState::Queued => self.event(&status.job, ReportState::Cancelled, None, false),
+            ReportState::Cancelled => Ok(()),
+            _ => Err(ProjectError::Conflict(
+                "only a queued Word report can be cancelled",
+            )),
+        }
+    }
+
+    pub fn archive(&self, job_id: &str) -> Result<(), ProjectError> {
+        let _guard = self.lock()?;
+        let status = self.read_status(job_id)?;
+        if status.archived {
+            return Ok(());
+        }
+        if !matches!(
+            status.state,
+            ReportState::Committed | ReportState::Cancelled
+        ) {
+            return Err(ProjectError::Conflict(
+                "only settled Word reports can be archived",
+            ));
+        }
+        self.event(&status.job, ReportState::Archived, None, false)
     }
 
     pub fn status(&self, job_id: &str) -> Result<ReportStatus, ProjectError> {
@@ -173,6 +484,25 @@ impl ReportQueue {
         job_id: &str,
         adapter: &mut impl WordAdapter,
     ) -> Result<ReportStatus, ProjectError> {
+        self.execute_inner(job_id, None, adapter)
+    }
+
+    /// Native host entry point. A saved queue record is not file-selection authority.
+    pub fn execute_selected(
+        &self,
+        job_id: &str,
+        selected: &Path,
+        adapter: &mut impl WordAdapter,
+    ) -> Result<ReportStatus, ProjectError> {
+        self.execute_inner(job_id, Some(selected), adapter)
+    }
+
+    fn execute_inner(
+        &self,
+        job_id: &str,
+        selection: Option<&Path>,
+        adapter: &mut impl WordAdapter,
+    ) -> Result<ReportStatus, ProjectError> {
         let _guard = self.lock()?;
         self.mark_interrupted()?;
         let status = self.read_status(job_id)?;
@@ -182,6 +512,9 @@ impl ReportQueue {
             ));
         }
         let job = status.job;
+        if let Some(selection) = selection {
+            let _chosen = selected_target(&job, selection)?;
+        }
         for other in self.list_unlocked()? {
             if other.state == ReportState::Uncertain
                 && storage::same_local_path(&other.job.target, &job.target)
@@ -191,40 +524,153 @@ impl ReportQueue {
                 ));
             }
         }
-        let (asset, png) = self.workspace.read_original(&job.asset_id)?;
-        if asset.sha256 != job.source_sha256 {
-            return Err(ProjectError::Integrity(
-                "queued original no longer matches the report",
-            ));
-        }
+        let items = self.prepared_images(&job)?;
+        let first = &items[0];
         let target = storage::checked_destination(&job.target, "docx")?;
         verify_target(&job, &target)?;
         adapter.preflight(&job).map_err(preflight_error)?;
         verify_target(&job, &target)?;
         let marker = marker_for(&job.id);
-        self.event(&job, ReportState::Prepared, None)?;
+        self.event(&job, ReportState::Prepared, None, false)?;
         let result = adapter.save_and_verify(PreparedReport {
             job: &job,
-            asset: &asset,
-            png: &png,
+            asset: &first.asset,
+            png: &first.png,
             marker: &marker,
+            items: &items,
+            journal: &self.directory,
         });
         if let Ok(commit) = result
             && valid_commit(&job, &target, &commit, &marker)
         {
-            self.event(&job, ReportState::Committed, Some(commit.clone()))?;
+            self.event(&job, ReportState::Committed, Some(commit.clone()), false)?;
             return Ok(ReportStatus {
                 job,
                 state: ReportState::Committed,
                 commit: Some(commit),
+                archived: false,
             });
         }
-        self.event(&job, ReportState::Uncertain, None)?;
+        self.event(&job, ReportState::Uncertain, None, false)?;
         Ok(ReportStatus {
             job,
             state: ReportState::Uncertain,
             commit: None,
+            archived: false,
         })
+    }
+
+    /// Resolve an uncertain publication by digest and read-only Word marker inspection.
+    /// It never reruns insertion and an unproven result stays blocked.
+    pub fn resolve(
+        &self,
+        job_id: &str,
+        selection: &Path,
+        adapter: &mut impl WordAdapter,
+    ) -> Result<ReportStatus, ProjectError> {
+        let _guard = self.lock()?;
+        self.mark_interrupted()?;
+        let status = self.read_status(job_id)?;
+        if status.state != ReportState::Uncertain {
+            return Err(ProjectError::Conflict(
+                "only uncertain Word reports can be inspected",
+            ));
+        }
+        let job = &status.job;
+        let target = selected_target(job, selection)?;
+        let proof: WordCommit = match self
+            .directory
+            .read_json(output_name(job_id), MAX_RECORD_BYTES)
+        {
+            Ok(proof) => proof,
+            Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(status);
+            }
+            Err(error) => return Err(error),
+        };
+        let marker = marker_for(job_id);
+        if !valid_commit(job, &target, &proof, &marker) {
+            return Ok(status);
+        }
+        #[cfg(windows)]
+        let document = storage::report_target::inspect_candidate(&target)?;
+        #[cfg(not(windows))]
+        let document = target.read_bounded(MAX_DOCUMENT_BYTES)?;
+        if storage::sha256(&document) != proof.document_sha256 {
+            return Ok(status);
+        }
+        if adapter
+            .inspect(job, &document)
+            .is_ok_and(|seen| seen == proof)
+            && valid_commit(job, &target, &proof, &marker)
+        {
+            self.event(job, ReportState::Committed, Some(proof.clone()), true)?;
+            return Ok(ReportStatus {
+                job: status.job,
+                state: ReportState::Committed,
+                commit: Some(proof),
+                archived: false,
+            });
+        }
+        Ok(status)
+    }
+
+    fn prepared_images(&self, job: &ReportJob) -> Result<Vec<PreparedImage>, ProjectError> {
+        if job.items.is_empty() {
+            let (asset, png) = self.workspace.read_original(&job.asset_id)?;
+            if asset.sha256 != job.source_sha256 {
+                return Err(ProjectError::Integrity(
+                    "queued original no longer matches the report",
+                ));
+            }
+            return Ok(vec![PreparedImage {
+                asset,
+                png,
+                caption: job.caption.clone(),
+            }]);
+        }
+        let mut total = 0usize;
+        let mut images = Vec::with_capacity(job.items.len());
+        for (index, item) in job.items.iter().enumerate() {
+            let (asset, png) = if let Some(asset_id) = &item.asset_id {
+                self.workspace.read_original(asset_id)?
+            } else {
+                let png = self
+                    .directory
+                    .read_bounded(image_name(&job.id, index), MAX_PNG_BYTES)?;
+                (
+                    Asset {
+                        id: item.sha256.clone(),
+                        width: item.width,
+                        height: item.height,
+                        context: String::new(),
+                        sha256: storage::sha256(&png),
+                        created_at_unix_ms: job.created_at_unix_ms,
+                    },
+                    png,
+                )
+            };
+            if asset.sha256 != item.sha256
+                || asset.width != item.width
+                || asset.height != item.height
+            {
+                return Err(ProjectError::Integrity(
+                    "queued image no longer matches the report",
+                ));
+            }
+            total = bounded_png_total(total, png.len())?;
+            images.push(PreparedImage {
+                asset,
+                png,
+                caption: item.caption.clone(),
+            });
+        }
+        Ok(images)
+    }
+
+    #[cfg(windows)]
+    pub fn staging_parent(&self) -> PathBuf {
+        self.directory.path().to_owned()
     }
 
     fn lock(&self) -> Result<File, ProjectError> {
@@ -262,7 +708,7 @@ impl ReportQueue {
         let mut recovered = Vec::new();
         for status in self.list_unlocked()? {
             if status.state == ReportState::Prepared {
-                self.event(&status.job, ReportState::Uncertain, None)?;
+                self.event(&status.job, ReportState::Uncertain, None, false)?;
                 recovered.push(status.job.id);
             }
         }
@@ -274,6 +720,7 @@ impl ReportQueue {
         job: &ReportJob,
         state: ReportState,
         commit: Option<WordCommit>,
+        recovered: bool,
     ) -> Result<(), ProjectError> {
         self.directory.publish_json(
             event_name(&job.id, state),
@@ -282,6 +729,7 @@ impl ReportQueue {
                 state,
                 marker: marker_for(&job.id),
                 commit,
+                recovered,
             },
         )
     }
@@ -299,6 +747,7 @@ impl ReportQueue {
             || event.state != state
             || event.marker != marker_for(id)
             || (state == ReportState::Committed) != event.commit.is_some()
+            || event.recovered && state != ReportState::Committed
             || event.commit.as_ref().is_some_and(|commit| {
                 commit.marker != event.marker || !is_id(&commit.document_sha256)
             })
@@ -330,22 +779,137 @@ impl ReportQueue {
             ));
         }
         check_context(&job.caption)?;
+        check_context(&job.heading)?;
+        if let Some(date) = &job.daily_date {
+            check_daily_date(date)?;
+        }
+        if job.items.len() > MAX_REPORT_ITEMS
+            || job
+                .items
+                .first()
+                .is_some_and(|first| first.sha256 != job.source_sha256)
+        {
+            return Err(ProjectError::Integrity(
+                "Word report item count or identity is invalid",
+            ));
+        }
+        for item in &job.items {
+            if !is_id(&item.sha256)
+                || item.asset_id.as_deref().is_some_and(|id| !is_id(id))
+                || item.width == 0
+                || item.height == 0
+                || item.width > crate::MAX_EDGE
+                || item.height > crate::MAX_EDGE
+                || u64::from(item.width) * u64::from(item.height) > crate::MAX_PIXELS
+            {
+                return Err(ProjectError::Integrity("Word report item is invalid"));
+            }
+            check_context(&item.caption)?;
+        }
         let prepared = self.read_event(id, ReportState::Prepared)?;
         let committed = self.read_event(id, ReportState::Committed)?;
         let uncertain = self.read_event(id, ReportState::Uncertain)?;
-        let (state, commit) = match (prepared, committed, uncertain) {
-            (None, None, None) => (ReportState::Queued, None),
-            (Some(_), None, None) => (ReportState::Prepared, None),
-            (Some(_), Some(event), None) => (ReportState::Committed, event.commit),
-            (Some(_), None, Some(_)) => (ReportState::Uncertain, None),
+        let cancelled = self.read_event(id, ReportState::Cancelled)?.is_some();
+        let archived = self.read_event(id, ReportState::Archived)?.is_some();
+        let (state, commit) = match (prepared, committed, uncertain, cancelled) {
+            (None, None, None, false) => (ReportState::Queued, None),
+            (None, None, None, true) => (ReportState::Cancelled, None),
+            (Some(_), None, None, false) => (ReportState::Prepared, None),
+            (Some(_), Some(event), None, false) if !event.recovered => {
+                (ReportState::Committed, event.commit)
+            }
+            (Some(_), Some(event), Some(_), false) if event.recovered => {
+                (ReportState::Committed, event.commit)
+            }
+            (Some(_), None, Some(_), false) => (ReportState::Uncertain, None),
             _ => {
                 return Err(ProjectError::Integrity(
                     "Word report state transitions are inconsistent",
                 ));
             }
         };
-        Ok(ReportStatus { job, state, commit })
+        if archived && !matches!(state, ReportState::Committed | ReportState::Cancelled) {
+            return Err(ProjectError::Integrity(
+                "unsettled Word report was archived",
+            ));
+        }
+        Ok(ReportStatus {
+            job,
+            state,
+            commit,
+            archived,
+        })
     }
+}
+
+fn check_daily_date(date: &str) -> Result<(), ProjectError> {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10
+        || bytes.iter().enumerate().any(|(index, byte)| {
+            if matches!(index, 4 | 7) {
+                *byte != b'-'
+            } else {
+                !byte.is_ascii_digit()
+            }
+        })
+    {
+        return Err(ProjectError::Invalid(
+            "daily report date must be YYYY-MM-DD",
+        ));
+    }
+    let month = (bytes[5] - b'0') * 10 + (bytes[6] - b'0');
+    let day = (bytes[8] - b'0') * 10 + (bytes[9] - b'0');
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(ProjectError::Invalid(
+            "daily report date is outside the calendar",
+        ));
+    }
+    Ok(())
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn selected_target(
+    job: &ReportJob,
+    selection: &Path,
+) -> Result<storage::Destination, ProjectError> {
+    let selected = storage::checked_destination(selection, "docx")?;
+    if !storage::same_local_path(&selected.path(), &job.target) {
+        return Err(ProjectError::Conflict(
+            "selection differs from the queued Word target",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        let binding = job.binding.as_ref().ok_or(ProjectError::Conflict(
+            "this previous report must be queued again with file identity",
+        ))?;
+        if !storage::report_target::same_folder(&selected, binding)? {
+            return Err(ProjectError::Conflict(
+                "selected Word folder identity changed",
+            ));
+        }
+    }
+    Ok(selected)
+}
+
+fn bounded_png_total(previous: usize, next: usize) -> Result<usize, ProjectError> {
+    previous
+        .checked_add(next)
+        .filter(|total| *total <= MAX_REPORT_PNG_BYTES && next as u64 <= MAX_PNG_BYTES)
+        .ok_or(ProjectError::Invalid(
+            "Word report image data exceeds its size limit",
+        ))
+}
+
+fn image_name(id: &str, index: usize) -> String {
+    format!("{id}.item-{index}.png")
+}
+
+fn output_name(id: &str) -> String {
+    format!("{id}.output.json")
 }
 
 fn queued_name(id: &str) -> String {
@@ -358,6 +922,8 @@ fn event_name(id: &str, state: ReportState) -> String {
         ReportState::Prepared => "prepared",
         ReportState::Committed => "committed",
         ReportState::Uncertain => "uncertain",
+        ReportState::Cancelled => "cancelled",
+        ReportState::Archived => "archived",
     };
     format!("{id}.{name}.json")
 }
