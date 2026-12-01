@@ -44,6 +44,7 @@ fn deterministic_clipping_alpha_and_no_overwrite_leave_originals_identical() {
                 y: 0,
                 width: 2,
                 height: 2,
+                options: Default::default(),
             },
             Layer {
                 asset_id: overlay.id,
@@ -51,6 +52,7 @@ fn deterministic_clipping_alpha_and_no_overwrite_leave_originals_identical() {
                 y: 1,
                 width: 2,
                 height: 1,
+                options: Default::default(),
             },
         ],
     };
@@ -139,6 +141,7 @@ fn rejects_unsafe_destinations_and_inputs_before_publish() {
             y: i32::MIN,
             width: 1,
             height: 1,
+            options: Default::default(),
         }],
     };
     assert_eq!(
@@ -180,7 +183,8 @@ fn rejects_unsafe_destinations_and_inputs_before_publish() {
                     x: 0,
                     y: 0,
                     width: 1,
-                    height: 1
+                    height: 1,
+                    options: Default::default(),
                 },]
             })
             .is_err()
@@ -213,6 +217,7 @@ fn saved_scene_revisions_reopen_in_order_and_reject_replaced_originals() {
         x: 0,
         y: 0,
         asset_id,
+        options: Default::default(),
     };
     let scene = Scene {
         width: 1,
@@ -257,4 +262,102 @@ fn saved_scene_revisions_reopen_in_order_and_reject_replaced_originals() {
         reopened.load_scene(&first.id),
         Err(ProjectError::Integrity(_))
     ));
+}
+
+#[test]
+fn editable_layers_crop_rotate_and_distinguish_integrity_from_missing() {
+    use aitsnap_project_core::{LayerOptions, MissingSource, SourceCrop};
+    let folder = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(folder.path()).unwrap();
+    let pixels = [RED, GREEN, BLUE, WHITE].concat();
+    let source = workspace.ingest_rgba(2, 2, &pixels, "grid").unwrap();
+    let mut scene = Scene {
+        width: 2,
+        height: 2,
+        layers: vec![Layer {
+            asset_id: source.id.clone(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            options: Default::default(),
+        }],
+    };
+    let original_record = serde_json::to_vec(&scene).unwrap();
+    assert!(!String::from_utf8_lossy(&original_record).contains("options"));
+    assert_eq!(
+        serde_json::from_slice::<Scene>(&original_record).unwrap(),
+        scene
+    );
+    scene.layers[0].options.rotate_degrees = 90;
+    assert_eq!(
+        decode(&workspace.render_png(&scene).unwrap()).2,
+        [BLUE, RED, WHITE, GREEN].concat()
+    );
+    let revision = workspace.save_scene("rotated", scene.clone()).unwrap();
+    assert_eq!(workspace.load_scene(&revision.id).unwrap(), scene);
+    scene.layers[0].options = LayerOptions {
+        crop: Some(SourceCrop {
+            x: 1,
+            y: 0,
+            width: 1,
+            height: 2,
+        }),
+        locked: true,
+        ..Default::default()
+    };
+    scene.layers[0].width = 1;
+    assert_eq!(
+        decode(&workspace.render_png(&scene).unwrap()).2,
+        [GREEN, TRANSPARENT, WHITE, TRANSPARENT].concat()
+    );
+    scene.layers[0].options.crop = Some(SourceCrop {
+        x: 2,
+        y: 0,
+        width: 1,
+        height: 2,
+    });
+    assert!(matches!(
+        workspace.render_png(&scene),
+        Err(ProjectError::Invalid(_))
+    ));
+    scene.layers[0].options = LayerOptions {
+        visible: false,
+        ..Default::default()
+    };
+    assert_eq!(
+        decode(&workspace.render_png(&scene).unwrap()).2,
+        [TRANSPARENT; 4].concat()
+    );
+
+    let actual = folder
+        .path()
+        .join("assets")
+        .join(format!("{}.png", source.id));
+    assert_eq!(decode(&fs::read(&actual).unwrap()).2, pixels);
+    fs::write(&actual, b"modified original").unwrap();
+    scene.layers[0].options = LayerOptions {
+        missing_source: MissingSource::Placeholder,
+        ..Default::default()
+    };
+    assert!(matches!(
+        workspace.render_png(&scene),
+        Err(ProjectError::Integrity(_))
+    ));
+    scene.layers[0].asset_id = "9".repeat(64);
+    assert_eq!(
+        decode(&workspace.render_png(&scene).unwrap()).2,
+        [
+            [92, 38, 48, 255],
+            TRANSPARENT,
+            [92, 38, 48, 255],
+            TRANSPARENT
+        ]
+        .concat()
+    );
+    scene.layers[0].options.missing_source = MissingSource::Skip;
+    assert_eq!(
+        decode(&workspace.render_png(&scene).unwrap()).2,
+        [TRANSPARENT; 4].concat()
+    );
 }

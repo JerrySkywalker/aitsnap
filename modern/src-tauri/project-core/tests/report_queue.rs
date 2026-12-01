@@ -306,6 +306,7 @@ fn uncertain_publication_recovers_exact_ordered_report_without_replay() {
             y: 0,
             width: 2,
             height: 1,
+            options: Default::default(),
         }],
     };
     let composite = workspace.render_png(&scene).unwrap();

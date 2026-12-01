@@ -49,6 +49,7 @@ fn concurrent_publish_to_one_new_target_has_one_winner() {
             y: 0,
             width: 1,
             height: 1,
+            options: Default::default(),
         }],
     };
     let target = temporary.path().join("one-output.png");

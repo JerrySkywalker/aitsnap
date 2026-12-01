@@ -10,7 +10,10 @@ import { CaptureBatchPane } from './CaptureBatchPane';
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
 type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureId:string|null };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
-type Layer = Rect & { assetId:string };
+type MissingSource = 'fail'|'skip'|'placeholder';
+type LayerOptions = { crop:Rect|null; rotateDegrees:number; preserveAspect:boolean; visible:boolean; locked:boolean; missingSource:MissingSource };
+type Layer = Rect & { assetId:string; options?:LayerOptions };
+const defaultLayerOptions:LayerOptions = {crop:null,rotateDegrees:0,preserveAspect:false,visible:true,locked:false,missingSource:'fail'};
 type Scene = { width:number; height:number; layers:Layer[] };
 type SceneRevision = { id:string; name:string; savedAtUnixMs:number };
 type ExportReceipt = { sha256:string; bytes:number; width:number; height:number };
@@ -139,9 +142,12 @@ function App() {
     setLayers([...layers,{assetId:asset.id,x:0,y:0,
       width:Math.max(1,Math.round(asset.width*factor)),height:Math.max(1,Math.round(asset.height*factor))}]);
   };
+  const changeLayerOptions = (index:number, change:Partial<LayerOptions>) => {
+    setLayers(current=>current.map((layer,at)=>at===index?{...layer,options:{...(layer.options??defaultLayerOptions),...change}}:layer));
+  };
   const moveLayer = (index:number, offset:number) => {
     const destination=index+offset;
-    if(destination<0||destination>=layers.length) return;
+    if(destination<0||destination>=layers.length||layers[index].options?.locked||layers[destination].options?.locked) return;
     const updated=layers.slice();
     [updated[index],updated[destination]]=[updated[destination],updated[index]];
     setLayers(updated);
@@ -217,16 +223,41 @@ function App() {
           <button type="button" disabled={busy||!asset||layers.length>=16||canvas.width<1||canvas.height<1}
             onClick={addLayer}>加入所选原图</button>
         </div>
-        <ol className="layers">{layers.map((layer,index)=><li key={index}>
+        <ol className="layers">{layers.map((layer,index)=>{
+          const layerOptions=layer.options??defaultLayerOptions;
+          const source=assets.find(item=>item.id===layer.assetId);
+          const layerLocked=busy||layerOptions.locked;
+          return <li key={index}>
           <div><strong>图层 {index+1}</strong>
             <div className="actions">
-              <button type="button" disabled={busy||index===0} aria-label={'图层 '+(index+1)+' 上移'} onClick={()=>moveLayer(index,-1)}>上移</button>
-              <button type="button" disabled={busy||index===layers.length-1} aria-label={'图层 '+(index+1)+' 下移'} onClick={()=>moveLayer(index,1)}>下移</button>
-              <button type="button" disabled={busy} onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button>
+              <button type="button" disabled={layerLocked||index===0||layers[index-1]?.options?.locked} aria-label={'图层 '+(index+1)+' 上移'} onClick={()=>moveLayer(index,-1)}>上移</button>
+              <button type="button" disabled={layerLocked||index===layers.length-1||layers[index+1]?.options?.locked} aria-label={'图层 '+(index+1)+' 下移'} onClick={()=>moveLayer(index,1)}>下移</button>
+              <button type="button" disabled={layerLocked} onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button>
             </div>
           </div>
-          <NumericRect value={layer} disabled={busy} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
-        </li>)}</ol>
+          <NumericRect value={layer} disabled={layerLocked} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
+          <details className="layer-options">
+            <summary>图层选项</summary>
+            <label className="check"><input type="checkbox" disabled={busy} checked={layerOptions.visible}
+              onChange={event=>changeLayerOptions(index,{visible:event.target.checked})}/>显示图层</label>
+            <label className="check"><input type="checkbox" disabled={busy} checked={layerOptions.locked}
+              onChange={event=>changeLayerOptions(index,{locked:event.target.checked})}/>锁定图层</label>
+            <label>旋转角度<input type="number" min={-360} max={360} value={layerOptions.rotateDegrees} disabled={layerLocked}
+              onChange={event=>changeLayerOptions(index,{rotateDegrees:Math.max(-360,Math.min(360,Math.trunc(event.target.valueAsNumber||0)))})}/></label>
+            <label className="check"><input type="checkbox" checked={layerOptions.preserveAspect} disabled={layerLocked}
+              onChange={event=>changeLayerOptions(index,{preserveAspect:event.target.checked})}/>保持裁切区域比例</label>
+            {source&&<label className="check"><input type="checkbox" checked={Boolean(layerOptions.crop)} disabled={layerLocked}
+              onChange={event=>changeLayerOptions(index,{crop:event.target.checked?{x:0,y:0,width:source.width,height:source.height}:null})}/>裁切原图</label>}
+            {layerOptions.crop&&<NumericRect value={layerOptions.crop} disabled={layerLocked}
+              change={crop=>changeLayerOptions(index,{crop:{...crop,x:Math.max(0,crop.x),y:Math.max(0,crop.y)}})}/>}
+            <label>原图缺失时<select disabled={layerLocked} value={layerOptions.missingSource}
+              onChange={event=>changeLayerOptions(index,{missingSource:event.target.value as MissingSource})}>
+              <option value="fail">停止并提示</option>
+              <option value="skip">跳过该图层</option>
+              <option value="placeholder">显示占位色</option>
+            </select></label>
+          </details>
+        </li>;})}</ol>
         <div className="actions">
           <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>
           <button type="button" className="primary" disabled={busy||!layers.length} onClick={save}>导出 PNG</button>

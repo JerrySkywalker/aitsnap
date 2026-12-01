@@ -88,6 +88,75 @@ pub struct Layer {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "LayerOptions::is_default")]
+    pub options: LayerOptions,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissingSource {
+    #[default]
+    Fail,
+    Skip,
+    Placeholder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl SourceCrop {
+    fn check(self, width: u32, height: u32) -> Result<(), ProjectError> {
+        if !self
+            .x
+            .checked_add(self.width)
+            .is_some_and(|limit| limit <= width)
+            || !self
+                .y
+                .checked_add(self.height)
+                .is_some_and(|limit| limit <= height)
+        {
+            return Err(ProjectError::Invalid(
+                "source crop falls outside the original image",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LayerOptions {
+    pub crop: Option<SourceCrop>,
+    pub rotate_degrees: i16,
+    pub preserve_aspect: bool,
+    pub visible: bool,
+    pub locked: bool,
+    pub missing_source: MissingSource,
+}
+
+impl Default for LayerOptions {
+    fn default() -> Self {
+        Self {
+            crop: None,
+            rotate_degrees: 0,
+            preserve_aspect: false,
+            visible: true,
+            locked: false,
+            missing_source: MissingSource::Fail,
+        }
+    }
+}
+
+impl LayerOptions {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -192,7 +261,21 @@ impl Workspace {
         let mut output = image::Canvas::new(scene.width, scene.height)?;
         let mut decoded_pixels = 0;
         for layer in &scene.layers {
-            let (asset, png) = self.read_original(&layer.asset_id)?;
+            if !layer.options.visible {
+                continue;
+            }
+            let (asset, png) = match self.read_original(&layer.asset_id) {
+                Ok(original) => original,
+                Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    match layer.options.missing_source {
+                        MissingSource::Fail => return Err(error.into()),
+                        MissingSource::Skip => {}
+                        MissingSource::Placeholder => output.draw_layer(None, layer)?,
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if image::visible_area(scene.width, scene.height, layer) == 0 {
                 continue;
             }
@@ -208,7 +291,7 @@ impl Workspace {
                 height: asset.height,
                 pixels: &rgba,
             };
-            output.draw(&source, layer.x, layer.y, layer.width, layer.height);
+            output.draw_layer(Some(&source), layer)?;
         }
         output.png()
     }
@@ -293,6 +376,15 @@ fn check_scene(scene: &Scene) -> Result<(), ProjectError> {
     for layer in &scene.layers {
         image::pixel_bytes(layer.width, layer.height)?;
         validate_id(&layer.asset_id)?;
+        if !(-360..=360).contains(&layer.options.rotate_degrees) {
+            return Err(ProjectError::Invalid("layer rotation exceeds one turn"));
+        }
+        if let Some(crop) = layer.options.crop {
+            image::pixel_bytes(crop.width, crop.height)?;
+        }
+        if !layer.options.visible {
+            continue;
+        }
         work += image::visible_area(scene.width, scene.height, layer);
         if work > MAX_RENDER_WORK {
             return Err(ProjectError::Invalid(

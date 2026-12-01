@@ -68,15 +68,22 @@ impl Workspace {
         let name = name.trim();
         validate_name(name)?;
         check_scene(&scene)?;
-        let mut originals = BTreeMap::new();
+        let mut verified = BTreeMap::new();
         for layer in &scene.layers {
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                originals.entry(layer.asset_id.clone())
-            {
-                let (asset, _) = self.read_original(&layer.asset_id)?;
-                entry.insert(asset.sha256);
+            let asset = match verified.entry(layer.asset_id.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(self.read_original(&layer.asset_id)?.0)
+                }
+            };
+            if let Some(crop) = layer.options.crop {
+                crop.check(asset.width, asset.height)?;
             }
         }
+        let originals = verified
+            .into_iter()
+            .map(|(id, asset)| (id, asset.sha256))
+            .collect();
         let saved_at_unix_ms = timestamp()?;
         let revision = SceneRevision {
             id: new_id("modern-scene", saved_at_unix_ms),

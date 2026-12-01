@@ -171,43 +171,12 @@ impl Canvas {
 }
 
 fn interpolate(image: &RgbaImage, crop: [i32; 4], u: f64, v: f64) -> [u8; 4] {
-    let sample_x = (u * f64::from(crop[2]) - 0.5).clamp(0.0, f64::from(crop[2] - 1));
-    let sample_y = (v * f64::from(crop[3]) - 0.5).clamp(0.0, f64::from(crop[3] - 1));
-    let x = sample_x.floor() as i32;
-    let y = sample_y.floor() as i32;
-    let fx = sample_x.fract();
-    let fy = sample_y.fract();
-    let next_x = (x + 1).min(crop[2] - 1);
-    let next_y = (y + 1).min(crop[3] - 1);
-    let sample = |x: i32, y: i32| {
-        image
-            .get_pixel((crop[0] + x) as u32, (crop[1] + y) as u32)
-            .0
+    let source = image::Raster {
+        width: image.width(),
+        height: image.height(),
+        pixels: image.as_raw(),
     };
-    let points = [
-        (sample(x, y), (1.0 - fx) * (1.0 - fy)),
-        (sample(next_x, y), fx * (1.0 - fy)),
-        (sample(x, next_y), (1.0 - fx) * fy),
-        (sample(next_x, next_y), fx * fy),
-    ];
-    let mut alpha = 0.0;
-    let mut channels = [0.0; 3];
-    for (pixel, weight) in points {
-        let a = f64::from(pixel[3]) * weight;
-        alpha += a;
-        for (channel, input) in channels.iter_mut().zip(pixel) {
-            *channel += f64::from(input) * a;
-        }
-    }
-    if alpha == 0.0 {
-        return [0; 4];
-    }
-    [
-        (channels[0] / alpha).round() as u8,
-        (channels[1] / alpha).round() as u8,
-        (channels[2] / alpha).round() as u8,
-        alpha.round() as u8,
-    ]
+    image::bilinear(&source, crop.map(|axis| axis as u32), u, v)
 }
 
 pub fn render_legacy_scene(

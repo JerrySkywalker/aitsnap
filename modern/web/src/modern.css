@@ -43,7 +43,12 @@ input { width:100%; min-width:0; }
 .canvas { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; align-items:end; }
 .layers { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
 .layers li { border:1px solid #43566d; padding:8px; border-radius:6px; display:grid; gap:8px; }
-.layers li div:first-child { display:flex; justify-content:space-between; align-items:center; }
+.layers li > div:first-child { display:flex; justify-content:space-between; align-items:center; }
+.layer-options { display:grid; }
+.layer-options > * + * { margin-top:8px; }
+.layer-options summary { cursor:pointer; }
+.layer-options .check { display:flex; gap:6px; align-items:center; }
+.layer-options .check input { width:auto; }
 select { width:100%; min-width:0; }
 .scene-history { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:end; }
 footer { border-top:1px solid #3e536b; padding:10px 20px; color:#cadef0; min-height:36px; }
