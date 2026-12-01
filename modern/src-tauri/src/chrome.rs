@@ -647,11 +647,13 @@ mod tests {
 
     #[test]
     fn duplicate_chords_and_invalid_profile_id_are_rejected() {
-        let mut settings = Preferences::default();
-        settings.alternate = Some(Binding {
-            shortcut: "shift + ctrl + f8".into(),
-            action: Action::Workbench,
-        });
+        let mut settings = Preferences {
+            alternate: Some(Binding {
+                shortcut: "shift + ctrl + f8".into(),
+                action: Action::Workbench,
+            }),
+            ..Preferences::default()
+        };
         assert!(settings.normalize().is_err());
         settings.alternate.as_mut().unwrap().shortcut = "Ctrl+F9".into();
         settings.alternate.as_mut().unwrap().action = Action::Profile {
