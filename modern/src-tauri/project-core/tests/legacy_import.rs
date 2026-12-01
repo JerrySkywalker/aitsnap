@@ -118,14 +118,10 @@ fn imports_both_capture_layouts_and_retains_source_bytes() {
     let old_flat = put(&flat_path, flat_batch);
     let context = legacy.join("old-catalog.json");
     let report = legacy.join("old-job.json");
-    put(
-        &context,
-        json!({"schemaVersion":1,"catalogId":"synthetic","catalogRevision":"2024-01","commands":[],"sequences":[]}),
-    );
-    put(
-        &report,
-        json!({"schemaVersion":1,"jobId":"fixture-job","batchId":"batch-flat","state":"PREPARED","items":[]}),
-    );
+    let catalog = include_bytes!("../../../../tests/fixtures/synthetic-ait/sequence-catalog.json");
+    let report_bytes = include_bytes!("../../../../tests/fixtures/synthetic-ait/report-job.json");
+    fs::write(&context, catalog).unwrap();
+    fs::write(&report, report_bytes).unwrap();
 
     let destination = root.join("Modern");
     let receipt = import_new(
@@ -169,6 +165,7 @@ fn imports_both_capture_layouts_and_retains_source_bytes() {
         receipt.sources[1].details["visible_layer_ids"],
         json!(["top"])
     );
+    assert_eq!(receipt.sources[4].details["old_catalog_id"], "CAT-SYN-001");
     assert_eq!(receipt.sources[5].details["dispatch_enabled"], false);
     let persisted: Value = serde_json::from_slice(&inspect(&destination).unwrap()).unwrap();
     assert_eq!(persisted["artifacts"].as_array().unwrap().len(), 3);
@@ -332,4 +329,71 @@ fn imports_schema_six_and_refuses_unknown_settings_versions() {
         .is_err()
     );
     assert!(!unsupported.exists());
+}
+
+#[test]
+fn imports_fixed_legacy_context_versions_and_checks_archived_bytes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let v1_bytes = include_bytes!("../../../../tests/fixtures/synthetic-ait/execution-event.json");
+    let v2_bytes =
+        include_bytes!("../../../../tests/fixtures/synthetic-ait/execution-event-v2.json");
+    let catalog_bytes =
+        include_bytes!("../../../../tests/fixtures/synthetic-ait/sequence-catalog.json");
+    let v1 = root.join("v1.json");
+    let v2 = root.join("v2.json");
+    fs::write(&v1, v1_bytes).unwrap();
+    fs::write(&v2, v2_bytes).unwrap();
+    let mut event: Value = serde_json::from_slice(v1_bytes).unwrap();
+    event["command"]
+        .as_object_mut()
+        .unwrap()
+        .remove("parameters");
+    let catalog: Value = serde_json::from_slice(catalog_bytes).unwrap();
+    let event_receipt = json!({
+        "schemaVersion": 1,
+        "sourceContentDigest": digest(v1_bytes),
+        "event": event,
+        "redaction": "parameter-values-omitted",
+        "catalogSnapshots": [{
+            "schemaVersion": 1,
+            "measuredSourceDigest": digest(catalog_bytes),
+            "format": "JSON-v1",
+            "catalog": catalog,
+        }],
+        "definitionStatus": "RESOLVED",
+    });
+    let export = root.join("export.json");
+    let export_bytes = put(
+        &export,
+        json!({
+            "schemaVersion": 1,
+            "kind": "AITSNAP_CONTEXT_EXPORT",
+            "createdAtUtc": "2026-10-31T06:35:00Z",
+            "redacted": true,
+            "events": [event_receipt],
+        }),
+    );
+    let result = root.join("modern");
+    let sources = [v1, v2, export].map(|path| Input {
+        kind: InputKind::Context,
+        path,
+    });
+    let imported = import_new(&sources, &result).unwrap();
+    assert_eq!(imported.sources[0].details["run_id"], "RUN-SYN-002");
+    assert_eq!(imported.sources[0].details["recorded_correlation"], "EXACT");
+    assert_eq!(imported.sources[1].legacy_schema, 2);
+    assert!(imported.sources[1].details["run_id"].is_null());
+    assert_eq!(
+        imported.sources[1].details["recorded_correlation"],
+        "UNLINKED"
+    );
+    assert_eq!(imported.sources[2].details["event_count"], 1);
+    assert_eq!(imported.sources[2].sha256, digest(&export_bytes));
+    assert!(inspect(&result).is_ok());
+
+    let path = result.join("legacy").join(&imported.sources[1].archive);
+    fs::write(&path, b"changed synthetic archive").unwrap();
+    assert!(inspect(&result).is_err());
+    assert_eq!(fs::read(&sources[1].path).unwrap(), v2_bytes);
 }

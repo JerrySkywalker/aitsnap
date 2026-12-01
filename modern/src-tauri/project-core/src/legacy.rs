@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Imports explicitly selected public Qt-era formats into a fresh Modern workspace.
+#[cfg(windows)]
+mod context;
 mod contracts;
 mod renderer;
 pub use renderer::{LegacyRenderReceipt, render_legacy_scene};
@@ -19,6 +21,7 @@ use std::{
 };
 
 const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONTEXT_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INPUTS: usize = 64;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -146,7 +149,12 @@ impl Staging<'_> {
                 .ok_or(ProjectError::Invalid("choose an absolute legacy path"))?,
             false,
         )?;
-        let raw = directory.read_bounded(filename, MAX_DOCUMENT_BYTES)?;
+        let limit = if matches!(input.kind, InputKind::Context) {
+            MAX_CONTEXT_DOCUMENT_BYTES
+        } else {
+            MAX_DOCUMENT_BYTES
+        };
+        let raw = directory.read_bounded(filename, limit)?;
         self.add_size(raw.len())?;
         let (version, details) = match input.kind {
             InputKind::Settings => {
@@ -171,7 +179,7 @@ impl Staging<'_> {
                 (old.schema_version, scene_details(&old))
             }
             InputKind::Batch => self.import_batch(&input.path, &directory, &raw)?,
-            InputKind::Context => context_details(&raw)?,
+            InputKind::Context => context::describe(&from_json(&raw)?)?,
             InputKind::ReportHistory => report_details(&raw)?,
         };
         let name = format!("document-{:04}.json", self.receipt.sources.len() + 1);
@@ -310,45 +318,29 @@ fn scene_details(scene: &Scene) -> Value {
     })
 }
 
-fn context_details(raw: &[u8]) -> Result<(u32, Value), ProjectError> {
-    let old: Value = from_json(raw)?;
-    let version = old["schemaVersion"].as_u64();
-    if version == Some(1)
-        && old["catalogId"].is_string()
-        && old["commands"].is_array()
-        && old["sequences"].is_array()
-    {
-        return Ok((
-            1,
-            serde_json::json!({
-                "record": "catalog",
-                "old_catalog_id": old["catalogId"],
-                "old_revision": old["catalogRevision"],
-                "action_dispatch": false,
-            }),
-        ));
-    }
-    if matches!(version, Some(1 | 2)) && old["eventId"].is_string() && old["runId"].is_string() {
-        return Ok((
-            version.unwrap_or(1) as u32,
-            serde_json::json!({
-                "record": "event",
-                "old_event_id": old["eventId"],
-                "run_id": old["runId"],
-                "action_dispatch": false,
-            }),
-        ));
-    }
-    Err(ProjectError::Integrity("unsupported legacy context record"))
-}
-
 fn report_details(raw: &[u8]) -> Result<(u32, Value), ProjectError> {
     let old: Value = from_json(raw)?;
     if old["schemaVersion"].as_u64() != Some(1)
         || !old["jobId"].is_string()
         || !old["batchId"].is_string()
-        || !old["state"].is_string()
-        || !old["items"].is_array()
+        || !matches!(
+            old["state"].as_str(),
+            Some(
+                "QUEUED"
+                    | "RUNNING"
+                    | "COMMITTED"
+                    | "RETRYABLE"
+                    | "FAILED"
+                    | "UNCERTAIN"
+                    | "CANCELLED"
+            )
+        )
+        || !old["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        || !old["target"]["documentPath"]
+            .as_str()
+            .is_some_and(|path| !path.is_empty())
     {
         return Err(ProjectError::Integrity("unsupported legacy report history"));
     }
@@ -528,5 +520,50 @@ pub fn import_new(_inputs: &[Input], _destination: &Path) -> Result<ImportReceip
 pub fn inspect(workspace: &Path) -> Result<Vec<u8>, ProjectError> {
     let root = storage::Directory::open(workspace, false)?;
     let archive = root.child(OsStr::new("legacy"), false)?;
-    archive.read_bounded("receipt.json", MAX_DOCUMENT_BYTES)
+    let bytes = archive.read_bounded("receipt.json", MAX_DOCUMENT_BYTES)?;
+    let receipt: ImportReceipt = from_json(&bytes)?;
+    if receipt.schema_version != 1 || !(1..=MAX_INPUTS).contains(&receipt.sources.len()) {
+        return Err(ProjectError::Integrity(
+            "legacy receipt identity is invalid",
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut total = 0u64;
+    let documents = receipt
+        .sources
+        .iter()
+        .map(|source| (&source.archive, &source.sha256, MAX_CONTEXT_DOCUMENT_BYTES));
+    let artifacts = receipt
+        .artifacts
+        .iter()
+        .map(|artifact| (&artifact.archive, &artifact.source_sha256, MAX_PNG_BYTES));
+    for (name, digest, limit) in documents.chain(artifacts) {
+        if !names.insert(name) {
+            return Err(ProjectError::Integrity(
+                "legacy archive entry is duplicated",
+            ));
+        }
+        let archived = archive.read_bounded(name, limit)?;
+        total += archived.len() as u64;
+        if total > MAX_ARCHIVE_BYTES || storage::sha256(&archived) != *digest {
+            return Err(ProjectError::Integrity(
+                "legacy archive digest or size is invalid",
+            ));
+        }
+    }
+    let assets = root.child(OsStr::new("assets"), false)?;
+    let migrated = Workspace { root, assets };
+    for artifact in receipt.artifacts {
+        match (artifact.modern_asset_id, artifact.modern_sha256) {
+            (Some(id), Some(digest)) if artifact.kind == "ORIGINAL" => {
+                let (record, _) = migrated.read_original(&id)?;
+                if record.sha256 != digest {
+                    return Err(ProjectError::Integrity("migrated asset digest is invalid"));
+                }
+            }
+            (None, None) if artifact.kind != "ORIGINAL" => {}
+            _ => return Err(ProjectError::Integrity("legacy asset binding is invalid")),
+        }
+    }
+    Ok(bytes)
 }

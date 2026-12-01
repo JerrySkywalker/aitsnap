@@ -14,7 +14,7 @@ aitsnap-legacy-import --inspect 'C:\AITSnap\Migrated'
 aitsnap-modern --workspace-dir 'C:\AITSnap\Migrated'
 ```
 
-The importer reads settings schemas 1–6, scene templates and batch manifests at schema 1, recognized context JSON records, and individual Word job records at schema 1. It resolves both batch-relative and fixed-hierarchy flat paths. Original retained captures become loadable Modern assets. Exact JSON and original, composite, and Word display copy bytes are retained under `legacy/`. The receipt identifies the old and new digests separately.
+The importer reads settings schemas 1–6, scene templates and batch manifests at schema 1, legacy sequence catalogs, execution events v1/v2, saved context receipts and context exports, and individual Word job records at schema 1. It resolves both batch-relative and fixed-hierarchy flat paths. Original retained captures become loadable Modern assets. Exact JSON and original, composite, and Word display copy bytes are retained under `legacy/`. The receipt identifies the old and new digests separately. Inspection reads every archived record and imported original, checks the recorded digests and reports a failure if any asset has changed.
 
 Legacy paths, report jobs and hotkeys are retained as data. The importer grants them no runtime permission. The historical settings remain archived for inspection. Modern uses its existing display, hotkey and report controls. Scene templates can be rendered from their imported batch with `--render <workspace> <batch-id> <scene-id> <new-output.png>`. The renderer uses the selected template revision and retained original image digests. It applies crop, aspect fit, rotation, visibility and stacking. Skips and placeholders remain explicit in the result.
 
