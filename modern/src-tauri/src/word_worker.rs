@@ -117,7 +117,7 @@ unsafe extern "C" {
         captions: *const *const u16,
         count: i32,
         table: i32,
-        verify_output: extern "C" fn(*mut c_void) -> i32,
+        materialize_output: extern "C" fn(*mut c_void, *const u16, u32) -> i32,
         verify_context: *mut c_void,
     ) -> i32;
 }
@@ -289,6 +289,7 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
     // matched count-bounded arrays. The buffers and pinned media outlive COM.
     let mut proof = OutputVerification {
         stage,
+        original: &document,
         output: None,
     };
     let status = unsafe {
@@ -306,7 +307,7 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
             caption_pointers.as_ptr(),
             image_pointers.len() as i32,
             i32::from(request.layout == ReportLayout::Table),
-            lock_output_for_readback,
+            materialize_word_output,
             (&mut proof as *mut OutputVerification<'_>).cast(),
         )
     };
@@ -334,6 +335,7 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
 
 struct OutputVerification<'a> {
     stage: &'a ReportScratch,
+    original: &'a [u8],
     output: Option<BoundOutput>,
 }
 
@@ -344,6 +346,35 @@ struct BoundOutput {
 }
 
 impl OutputVerification<'_> {
+    fn save_model(&mut self, flat: &str) -> Result<(), ()> {
+        if self.output.is_some() {
+            return Err(());
+        }
+        let bytes =
+            super::word_flat_opc::materialize(flat, self.original, DOCUMENT_BYTES as usize)?;
+        // Derive the authoritative digest before any output path is opened.
+        let expected = report_digest(&bytes);
+        self.stage
+            .publish(OUTPUT_DOCUMENT, &bytes)
+            .map_err(|_| ())?;
+        self.bind_materialized(&expected)
+    }
+
+    fn bind_materialized(&mut self, expected: &str) -> Result<(), ()> {
+        let file = self.stage.pin_read_only(OUTPUT_DOCUMENT).map_err(|_| ())?;
+        let identity = ReportScratch::file_identity(&file).map_err(|_| ())?;
+        let bytes = ReportScratch::read_pinned(&file, DOCUMENT_BYTES).map_err(|_| ())?;
+        if report_digest(&bytes) != expected {
+            return Err(());
+        }
+        self.output = Some(BoundOutput {
+            file,
+            identity,
+            digest: expected.to_owned(),
+        });
+        Ok(())
+    }
+
     fn confirm_readback(&self) -> Option<String> {
         let bound = self.output.as_ref()?;
         let named = self.stage.pin_read_only(OUTPUT_DOCUMENT).ok()?;
@@ -354,35 +385,20 @@ impl OutputVerification<'_> {
     }
 }
 
-extern "C" fn lock_output_for_readback(context: *mut c_void) -> i32 {
-    // Called synchronously by the STA bridge. Context and stage remain live
-    // from before Word SaveAs until after marker verification and shutdown.
+extern "C" fn materialize_word_output(context: *mut c_void, flat: *const u16, units: u32) -> i32 {
+    let length = units as usize;
+    if flat.is_null() || !(1..=super::word_flat_opc::MAX_FLAT_UNITS).contains(&length) {
+        return 0;
+    }
+    // The COM STA owns the full BSTR for the duration of this synchronous call.
     let Some(verification) = (unsafe { context.cast::<OutputVerification<'_>>().as_mut() }) else {
         return 0;
     };
-    if verification.output.is_some() {
-        return 0;
-    }
-    // This pin is acquired before Word releases the saved document. A
-    // live writer, deleter or writable mapping makes the strict open fail.
-    let Ok(file) = verification.stage.pin_read_only(OUTPUT_DOCUMENT) else {
+    let model = unsafe { std::slice::from_raw_parts(flat, length) };
+    let Ok(xml) = String::from_utf16(model) else {
         return 0;
     };
-    let Ok(identity) = ReportScratch::file_identity(&file) else {
-        return 0;
-    };
-    let Ok(bytes) = ReportScratch::read_pinned(&file, DOCUMENT_BYTES) else {
-        return 0;
-    };
-    if super::word_docx::restricted_docx(&bytes).is_err() {
-        return 0;
-    }
-    verification.output = Some(BoundOutput {
-        file,
-        identity,
-        digest: report_digest(&bytes),
-    });
-    1
+    i32::from(verification.save_model(&xml).is_ok())
 }
 
 fn valid_png(bytes: &[u8]) -> bool {
@@ -651,9 +667,10 @@ mod tests {
         );
         let mut proof = OutputVerification {
             stage: &staged,
+            original: &bytes,
             output: None,
         };
-        let raw = (&mut proof as *mut OutputVerification<'_>).cast();
+        let expected = report_digest(&bytes);
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -663,12 +680,53 @@ mod tests {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(&output)
             .unwrap();
-        assert_eq!(lock_output_for_readback(raw), 0);
+        assert!(proof.bind_materialized(&expected).is_err());
         assert!(proof.confirm_readback().is_none());
         drop(incompatible);
-        assert_eq!(lock_output_for_readback(raw), 1);
+        assert!(
+            proof
+                .bind_materialized(&report_digest(b"different content"))
+                .is_err()
+        );
+        assert!(proof.confirm_readback().is_none());
+        proof.bind_materialized(&expected).unwrap();
         assert!(std::fs::rename(&output, stage.path().join("substitute-output.docx")).is_err());
         assert_eq!(proof.confirm_readback().unwrap(), report_digest(&bytes));
+    }
+
+    #[test]
+    fn different_well_formed_package_at_first_pin_cannot_replace_live_model() {
+        use super::super::{word_docx, word_flat_opc};
+        let root = tempfile::tempdir().unwrap();
+        let stage = new_stage(root.path()).unwrap();
+        let scratch = ReportScratch::open(stage.path()).unwrap();
+        let original = word_docx::blank_docx().unwrap();
+        let expected = word_flat_opc::materialize(
+            &word_flat_opc::flat_fixture("fixture marker with original text", true),
+            &original,
+            DOCUMENT_BYTES as usize,
+        )
+        .unwrap();
+        let alternate = word_flat_opc::materialize(
+            &word_flat_opc::flat_fixture("fixture marker with substituted text", true),
+            &original,
+            DOCUMENT_BYTES as usize,
+        )
+        .unwrap();
+        let mut proof = OutputVerification {
+            stage: &scratch,
+            original: &original,
+            output: None,
+        };
+        scratch.publish(OUTPUT_DOCUMENT, &alternate).unwrap();
+        assert!(proof.bind_materialized(&report_digest(&expected)).is_err());
+        assert!(proof.confirm_readback().is_none());
+        let flat = word_flat_opc::flat_fixture("fixture marker with original text", true);
+        assert!(proof.save_model(&flat).is_err());
+        assert_eq!(
+            scratch.read(OUTPUT_DOCUMENT, DOCUMENT_BYTES).unwrap(),
+            alternate
+        );
     }
 
     #[test]

@@ -793,7 +793,9 @@ fn abandoning_flushed_stage_before_publication_preserves_target_and_cleans_stage
 }
 
 #[cfg(windows)]
-struct RacingCreate;
+struct RacingCreate {
+    interrupt: bool,
+}
 
 #[cfg(windows)]
 impl WordAdapter for RacingCreate {
@@ -817,7 +819,10 @@ impl WordAdapter for RacingCreate {
             .unwrap()
             .prepare_publication(candidate)
             .unwrap();
-        prepared.record_output(&sha256(candidate)).unwrap();
+        let candidate_proof = publication.candidate_proof().unwrap();
+        prepared
+            .record_create_candidate(&sha256(candidate), candidate_proof)
+            .unwrap();
         let mut competitor = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -829,8 +834,12 @@ impl WordAdapter for RacingCreate {
         competitor.sync_all().unwrap();
         drop(competitor);
         assert_eq!(
-            publication.publish_with_outcome().unwrap(),
+            publication.publish_journaled().unwrap(),
             ReportPublicationOutcome::CreateCollision
+        );
+        assert!(
+            !self.interrupt,
+            "synthetic crash after create collision before no-write event"
         );
         Err(WordMutationFailure::CreateCollision)
     }
@@ -851,7 +860,7 @@ fn definitive_create_collision_remains_no_write_across_restart() {
         .unwrap();
     assert_eq!(
         queue
-            .execute_selected(&job.id, &target, &mut RacingCreate)
+            .execute_selected(&job.id, &target, &mut RacingCreate { interrupt: false })
             .unwrap()
             .state,
         ReportState::NoWrite
@@ -1092,4 +1101,70 @@ fn executing_historical_daily_append_rechecks_current_head_before_preflight() {
             .state,
         ReportState::Committed
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn crash_before_no_write_uses_only_the_same_flushed_candidate() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(fixture.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[1, 3, 5, 255], "synthetic")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = fixture.path().join("report.docx");
+    let job = queue
+        .enqueue(&asset.id, &target, ReportMode::Create, "")
+        .unwrap();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            queue.execute_selected(&job.id, &target, &mut RacingCreate { interrupt: true })
+        }))
+        .is_err()
+    );
+    let journal = fixture.path().join("report-queue");
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &fs::read(journal.join(format!("{}.prepared.json", job.id))).unwrap(),
+    )
+    .unwrap();
+    let candidate = fixture
+        .path()
+        .join(prepared["publicationCandidate"]["name"].as_str().unwrap());
+    assert_eq!(
+        fs::read(&candidate).unwrap(),
+        b"verified synthetic Word candidate"
+    );
+
+    let queue = Workspace::open(fixture.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::Uncertain);
+    let exact_bytes = fs::read(&candidate).unwrap();
+    fs::write(&candidate, b"same identity with wrong digest").unwrap();
+    assert!(queue.restore_original(&job.id, &target).is_err());
+    fs::write(&candidate, &exact_bytes).unwrap();
+    let genuine = fixture.path().join("genuine-stage-held.tmp");
+    fs::rename(&candidate, &genuine).unwrap();
+    assert!(queue.restore_original(&job.id, &target).is_err());
+    fs::write(&candidate, &exact_bytes).unwrap();
+    assert!(queue.restore_original(&job.id, &target).is_err());
+    let substitute = fixture.path().join("different-identity-same-bytes.tmp");
+    fs::rename(&candidate, &substitute).unwrap();
+    fs::rename(&genuine, &candidate).unwrap();
+
+    assert_eq!(
+        queue.restore_original(&job.id, &target).unwrap().state,
+        ReportState::NoWrite
+    );
+    assert!(!candidate.exists());
+    assert_eq!(fs::read(&substitute).unwrap(), exact_bytes);
+    assert_eq!(fs::read(&target).unwrap(), b"independent winning document");
+    let queue = Workspace::open(fixture.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::NoWrite);
+    queue.archive(&job.id).unwrap();
+    assert!(queue.status(&job.id).unwrap().archived);
 }

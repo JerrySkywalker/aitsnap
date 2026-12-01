@@ -3,6 +3,7 @@
 //! A Word worker receives only private staged copies. These capabilities stay in the host.
 
 use super::{Destination, Directory, ProjectError, checked_destination, sha256};
+use crate::word::ReportCandidateProof;
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
@@ -36,6 +37,7 @@ struct AppendOriginal {
 pub struct ReportPublication {
     target: ReportDestination,
     candidate: Option<File>,
+    candidate_name: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +56,28 @@ impl ReportPublication {
         }
     }
 
-    pub fn publish_with_outcome(mut self) -> Result<ReportPublicationOutcome, ProjectError> {
+    pub fn candidate_proof(&self) -> Result<ReportCandidateProof, ProjectError> {
+        let held = self.candidate.as_ref().ok_or(ProjectError::Integrity(
+            "Word publication candidate is missing",
+        ))?;
+        Ok(ReportCandidateProof {
+            name: self.candidate_name.clone(),
+            identity: ReportScratch::file_identity(held)?,
+            sha256: sha256(&read(held)?),
+        })
+    }
+
+    pub fn publish_with_outcome(self) -> Result<ReportPublicationOutcome, ProjectError> {
+        self.finish(false)
+    }
+
+    /// For a create with recorded candidate proof, keep the same candidate
+    /// available until the queue can record or recover the publication outcome.
+    pub fn publish_journaled(self) -> Result<ReportPublicationOutcome, ProjectError> {
+        self.finish(true)
+    }
+
+    fn finish(mut self, retain_create: bool) -> Result<ReportPublicationOutcome, ProjectError> {
         let candidate = self.candidate.as_ref().ok_or(ProjectError::Integrity(
             "Word publication candidate is missing",
         ))?;
@@ -67,11 +90,13 @@ impl ReportPublication {
             &self.target.selected.name,
             original,
             candidate,
-        )?;
-        if outcome == ReportPublicationOutcome::Published {
+        );
+        if (retain_create && original.is_none())
+            || matches!(outcome, Ok(ReportPublicationOutcome::Published))
+        {
             drop(self.candidate.take());
         }
-        Ok(outcome)
+        outcome
     }
 }
 
@@ -143,13 +168,14 @@ impl ReportDestination {
             ));
         }
         let original = self.original.as_ref().map(|entry| &entry.file);
-        let candidate = self
+        let (candidate, candidate_name) = self
             .selected
             .directory
             .prepare_report_candidate(original, bytes)?;
         Ok(ReportPublication {
             target: self,
             candidate: Some(candidate),
+            candidate_name,
         })
     }
 
@@ -237,6 +263,47 @@ fn same_original(
     use super::platform::report_destination::{identity, plain_data_stream};
     plain_data_stream(file)?;
     Ok(Some(identity(file)?) == binding.original && sha256(&read(file)?) == expected)
+}
+
+pub(crate) struct RecoveredCandidate {
+    directory: Arc<Directory>,
+    file: File,
+}
+
+impl RecoveredCandidate {
+    pub(crate) fn discard(self) {
+        self.directory.discard_report_candidate(&self.file);
+    }
+}
+
+/// The no-replace rename would have removed this candidate's original name.
+/// Return the verified single-link object, kept exclusive through journalling.
+pub(crate) fn surviving_candidate(
+    selected: &Destination,
+    proof: &ReportCandidateProof,
+) -> Result<Option<RecoveredCandidate>, ProjectError> {
+    if !proof.valid() {
+        return Err(ProjectError::Integrity("Word candidate proof is invalid"));
+    }
+    let file = match selected
+        .directory
+        .reserve_report_append(OsStr::new(&proof.name))
+    {
+        Ok(file) => file,
+        Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if ReportScratch::file_identity(&file)? != proof.identity
+        || sha256(&read(&file)?) != proof.sha256
+    {
+        return Ok(None);
+    }
+    Ok(Some(RecoveredCandidate {
+        directory: Arc::clone(&selected.directory),
+        file,
+    }))
 }
 
 pub(crate) fn inspect_candidate(selected: &Destination) -> Result<Vec<u8>, ProjectError> {

@@ -143,6 +143,37 @@ impl ReportJob {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReportCandidateProof {
+    pub name: String,
+    pub identity: [u64; 3],
+    pub sha256: String,
+}
+
+impl ReportCandidateProof {
+    pub(crate) fn valid(&self) -> bool {
+        let Some((pid, serial)) = self
+            .name
+            .strip_prefix(".aitsnap-report-stage-")
+            .and_then(|suffix| suffix.split_once('-'))
+        else {
+            return false;
+        };
+        let Ok(process) = pid.parse::<u32>() else {
+            return false;
+        };
+        let Ok(sequence) = serial.parse::<u64>() else {
+            return false;
+        };
+        process != 0
+            && pid == process.to_string()
+            && serial == sequence.to_string()
+            && self.identity[1] != 0
+            && is_id(&self.sha256)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WordCommit {
     pub marker: String,
     pub document_sha256: String,
@@ -172,6 +203,33 @@ impl PreparedReport<'_> {
     /// Record the verified candidate before the host touches the selected output name.
     /// Recovery requires these exact saved bytes as well as a Word marker readback.
     pub fn record_output(&self, document_sha256: &str) -> Result<(), ProjectError> {
+        self.record_output_intent(document_sha256, None)
+    }
+
+    /// Journal the exact flushed candidate before the sole no-replace create rename.
+    #[cfg(windows)]
+    pub fn record_create_candidate(
+        &self,
+        document_sha256: &str,
+        candidate: ReportCandidateProof,
+    ) -> Result<(), ProjectError> {
+        if self.job.mode != ReportMode::Create
+            || !self.deferred_publication
+            || !candidate.valid()
+            || candidate.sha256 != document_sha256
+        {
+            return Err(ProjectError::Integrity(
+                "Word create candidate does not match its publication intent",
+            ));
+        }
+        self.record_output_intent(document_sha256, Some(candidate))
+    }
+
+    fn record_output_intent(
+        &self,
+        document_sha256: &str,
+        publication_candidate: Option<ReportCandidateProof>,
+    ) -> Result<(), ProjectError> {
         validate_id(document_sha256)?;
         let proof = WordCommit {
             marker: self.marker.into(),
@@ -187,6 +245,7 @@ impl PreparedReport<'_> {
                     commit: None,
                     recovered: false,
                     publication_proof: Some(proof),
+                    publication_candidate,
                 },
             )
         } else {
@@ -255,6 +314,8 @@ struct Event {
     recovered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_proof: Option<WordCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_candidate: Option<ReportCandidateProof>,
 }
 
 struct DailyTarget {
@@ -647,6 +708,16 @@ impl ReportQueue {
                 ));
             }
             self.event(&job, ReportState::NoWrite, None, false)?;
+            // The collision is already durable. Discard only the exact stage
+            // that still matches its proof. Missing or foreign files remain alone.
+            #[cfg(windows)]
+            if let Some(prepared) = self.read_event(job_id, ReportState::Prepared)?
+                && let Some(candidate) = prepared.publication_candidate
+                && let Ok(Some(held)) =
+                    storage::report_target::surviving_candidate(&target, &candidate)
+            {
+                held.discard();
+            }
             return self.read_status(job_id);
         }
         if let Ok(commit) = result
@@ -758,6 +829,19 @@ impl ReportQueue {
         let job = &status.job;
         let selected = selected_target(job, selection, false)?;
         let binding = job.binding.as_ref().ok_or_else(legacy_hold)?;
+        if job.mode == ReportMode::Create
+            && let Some(prepared) = self.read_event(job_id, ReportState::Prepared)?
+            && let Some(candidate) = prepared.publication_candidate
+        {
+            let held = storage::report_target::surviving_candidate(&selected, &candidate)?.ok_or(
+                ProjectError::Conflict(
+                    "the original Word create candidate cannot prove a no-write outcome",
+                ),
+            )?;
+            self.event(job, ReportState::NoWrite, None, true)?;
+            held.discard();
+            return self.read_status(job_id);
+        }
         let proof = self.publication_proof(job_id)?;
         if let Some(proof) = &proof
             && (proof.marker != marker_for(job_id) || !is_id(&proof.document_sha256))
@@ -909,6 +993,7 @@ impl ReportQueue {
                 commit,
                 recovered,
                 publication_proof: None,
+                publication_candidate: None,
             },
         )
     }
@@ -926,8 +1011,18 @@ impl ReportQueue {
             || event.state != state
             || event.marker != marker_for(id)
             || (state == ReportState::Committed) != event.commit.is_some()
-            || event.recovered && state != ReportState::Committed
+            || event.recovered && !matches!(state, ReportState::Committed | ReportState::NoWrite)
             || event.publication_proof.is_some() && state != ReportState::Prepared
+            || event
+                .publication_candidate
+                .as_ref()
+                .is_some_and(|candidate| {
+                    !candidate.valid()
+                        || event
+                            .publication_proof
+                            .as_ref()
+                            .is_none_or(|proof| proof.document_sha256 != candidate.sha256)
+                })
             || event
                 .publication_proof
                 .as_ref()
@@ -995,21 +1090,36 @@ impl ReportQueue {
         let cancelled = self.read_event(id, ReportState::Cancelled)?.is_some();
         let archived = self.read_event(id, ReportState::Archived)?.is_some();
         let rolled_back = self.read_event(id, ReportState::RolledBack)?.is_some();
-        let no_write = self.read_event(id, ReportState::NoWrite)?.is_some();
-        if no_write
-            && (job.mode != ReportMode::Create
-                || prepared
-                    .as_ref()
-                    .and_then(|event| event.publication_proof.as_ref())
-                    .is_none()
-                || committed.is_some()
-                || uncertain.is_some()
-                || cancelled
-                || rolled_back)
-        {
+        let no_write = self.read_event(id, ReportState::NoWrite)?;
+        if no_write.is_some() && job.mode != ReportMode::Create {
             return Err(ProjectError::Integrity(
                 "Word no-write collision event is inconsistent",
             ));
+        }
+        if prepared
+            .as_ref()
+            .is_some_and(|event| event.publication_candidate.is_some())
+            && job.mode != ReportMode::Create
+        {
+            return Err(ProjectError::Integrity(
+                "Word create candidate exists on a non-create report",
+            ));
+        }
+        if let Some(event) = no_write.as_ref() {
+            let intent = prepared.as_ref().ok_or(ProjectError::Integrity(
+                "Word no-write event has no publication intent",
+            ))?;
+            if intent.publication_proof.is_none()
+                || committed.is_some()
+                || uncertain.is_some() != event.recovered
+                || event.recovered && intent.publication_candidate.is_none()
+                || cancelled
+                || rolled_back
+            {
+                return Err(ProjectError::Integrity(
+                    "Word no-write collision event is inconsistent",
+                ));
+            }
         }
         if let Some(intent) = prepared
             .as_ref()
@@ -1025,7 +1135,7 @@ impl ReportQueue {
         let (state, commit) = match (prepared, committed, uncertain, cancelled) {
             (None, None, None, false) => (ReportState::Queued, None),
             (None, None, None, true) => (ReportState::Cancelled, None),
-            (Some(_), None, None, false) if no_write => (ReportState::NoWrite, None),
+            (Some(_), None, _, false) if no_write.is_some() => (ReportState::NoWrite, None),
             (Some(_), None, None, false) => (ReportState::Prepared, None),
             (Some(_), Some(event), None, false) if !event.recovered => {
                 (ReportState::Committed, event.commit)
