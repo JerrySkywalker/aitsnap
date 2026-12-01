@@ -2,6 +2,7 @@
 
 //! Bounded local capture storage and scene rendering for AITSnap Modern.
 
+mod capture_control_preferences;
 mod capture_profiles;
 mod image;
 #[cfg(feature = "legacy-import")]

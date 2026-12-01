@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+import { useCallback, useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+
+export type CaptureOutput = 'save' | 'copy' | 'save_and_copy';
+export type ControlSelection = {profileId:string|null; route:CaptureOutput|null};
+type Action = {kind:'workbench'} | {kind:'profile'; profileId:string; route:CaptureOutput};
+type Binding = {shortcut:string; action:Action};
+type Preferences = {
+  schemaVersion:number;
+  primary:Binding|null;
+  alternate:Binding|null;
+  startInTray:boolean;
+  minimizeToTray:boolean;
+};
+type Registration =
+  | {state:'active'|'paused'|'disabled'}
+  | {state:'conflict'; code:number}
+  | {state:'unavailable'; code:number|null};
+type Controls = {
+  preferences:Preferences;
+  revision:string;
+  paused:boolean;
+  registrations:[Registration, Registration];
+  missingProfiles:[boolean, boolean];
+  trayAvailable:boolean;
+  loadError:string|null;
+  notice:string|null;
+};
+type Profile = {id:string; name:string; savedAtUnixMs:number};
+const CHANGE_EVENT = 'aitsnap-capture-controls-changed';
+const SLOTS = ['primary', 'alternate'] as const;
+
+function registrationText(registration:Registration, missingProfile:boolean) {
+  if (missingProfile) return '采集配置不可用';
+  switch (registration.state) {
+    case 'active': return '已注册';
+    case 'paused': return '已暂停';
+    case 'disabled': return '未启用';
+    case 'conflict': return '按键已被占用（Win32 '+registration.code+'）';
+    case 'unavailable': return registration.code === null
+      ? '热键服务不可用'
+      : '注册失败（Win32 '+registration.code+'）';
+  }
+}
+
+const message = (error:unknown) => typeof error === 'string' ? error : '无法完成热键和托盘操作。';
+
+export function CaptureControls({disabled, onSelection}: {
+  disabled:boolean;
+  onSelection:(selection:ControlSelection)=>void;
+}) {
+  const [controls,setControls] = useState<Controls|null>(null);
+  const [draft,setDraft] = useState<Preferences|null>(null);
+  const [profiles,setProfiles] = useState<Profile[]>([]);
+  const [working,setWorking] = useState(false);
+  const [notice,setNotice] = useState('');
+
+  const synchronizeProfiles = useCallback(async () => {
+    try { setProfiles(await invoke<Profile[]>('capture_profiles')); }
+    catch (error) { setNotice(message(error)); }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    let synchronizing = Promise.resolve();
+    const refresh = () => {
+      synchronizing = synchronizing.then(async () => {
+        if (!alive) return;
+        try {
+          const selection = await invoke<ControlSelection|null>('take_capture_control_selection');
+          if (!alive) return;
+          if (selection) onSelection(selection);
+          const next = await invoke<Controls>('capture_controls');
+          if (alive) {
+            setControls(next);
+            setDraft(current => current ?? next.preferences);
+          }
+        } catch (error) {
+          if (alive) setNotice(message(error));
+        }
+      });
+    };
+    const listener = getCurrentWebviewWindow().listen(CHANGE_EVENT, refresh);
+    // Subscribe first and then consume requests queued while the webview was starting.
+    void listener.then(refresh).catch(error => {
+      if (alive) {
+        setNotice(message(error));
+        refresh();
+      }
+    });
+    return () => {
+      alive = false;
+      void listener.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [onSelection]);
+
+  const busy = disabled || working;
+  const run = async (command:string, args?:Record<string,unknown>, adopt=false) => {
+    if (busy) return;
+    setWorking(true);
+    setNotice('');
+    try {
+      const next = await invoke<Controls>(command, args);
+      setControls(next);
+      if (adopt) setDraft(next.preferences);
+    } catch (error) {
+      setNotice(message(error));
+      try { setControls(await invoke<Controls>('capture_controls')); }
+      catch { /* Retain the last known registration status with the error. */ }
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const changeBinding = (slot:typeof SLOTS[number], binding:Binding|null) => {
+    setDraft(current => current && {...current, [slot]:binding});
+  };
+
+  return <details className="capture-controls" onToggle={event => {
+    if (event.currentTarget.open) void synchronizeProfiles();
+  }}>
+    <summary>热键和托盘</summary>
+    {controls && draft && <>
+      {SLOTS.map((slot, index) => {
+        const binding = draft[slot];
+        const label = index === 0 ? '主热键' : '备用热键';
+        const profile = binding?.action.kind === 'profile' ? binding.action : null;
+        const unavailable = busy || controls.loadError !== null;
+        return <fieldset key={slot} disabled={unavailable}>
+          <legend>{label} · {registrationText(controls.registrations[index], controls.missingProfiles[index])}</legend>
+          <label className="check"><input type="checkbox" checked={binding !== null}
+            onChange={event => changeBinding(slot, event.target.checked ? {
+              shortcut:index === 0 ? 'Ctrl+Shift+F8' : 'Ctrl+Shift+F9',
+              action:{kind:'workbench'},
+            } : null)}/>启用{label}</label>
+          {binding && <>
+            <label>按键组合<input value={binding.shortcut} maxLength={40} spellCheck={false}
+              onChange={event => changeBinding(slot,{...binding,shortcut:event.target.value})}/></label>
+            <label>动作<select value={binding.action.kind} onChange={event => {
+              changeBinding(slot,{...binding,action:event.target.value === 'profile'
+                ? {kind:'profile',profileId:'',route:'save'}
+                : {kind:'workbench'}});
+              if (event.target.value === 'profile') void synchronizeProfiles();
+            }}>
+              <option value="workbench">打开工作台</option>
+              <option value="profile">载入已保存的采集配置</option>
+            </select></label>
+            {profile && <>
+              <label>采集配置版本<select value={profile.profileId}
+                onChange={event => changeBinding(slot,{...binding,action:{...profile,profileId:event.target.value}})}>
+                <option value="">选择已保存的采集配置</option>
+                {profile.profileId && !profiles.some(item => item.id === profile.profileId) &&
+                  <option value={profile.profileId}>当前配置版本</option>}
+                {profiles.map(item => <option key={item.id} value={item.id}>
+                  {item.name} · {new Date(item.savedAtUnixMs).toLocaleString()}
+                </option>)}
+              </select></label>
+              <label>输出选择<select value={profile.route}
+                onChange={event => changeBinding(slot,{...binding,action:{...profile,route:event.target.value as CaptureOutput}})}>
+                <option value="save">保存原图</option>
+                <option value="copy">复制一张</option>
+                <option value="save_and_copy">保存原图并复制一张</option>
+              </select></label>
+            </>}
+          </>}
+        </fieldset>;
+      })}
+      <p className="hint">热键只打开工作台或载入选区。采集和复制仍需要原生确认。</p>
+      <label className="check"><input type="checkbox" checked={draft.startInTray} disabled={busy||!!controls.loadError}
+        onChange={event => setDraft({...draft,startInTray:event.target.checked})}/>启动时进入通知区域</label>
+      <label className="check"><input type="checkbox" checked={draft.minimizeToTray} disabled={busy||!!controls.loadError}
+        onChange={event => setDraft({...draft,minimizeToTray:event.target.checked})}/>最小化时进入通知区域</label>
+      {!controls.trayAvailable && <p role="status">通知区域不可用。工作台可从任务栏打开。</p>}
+      <div className="actions">
+        <button type="button" disabled={busy||!!controls.loadError}
+          onClick={() => void run('update_capture_controls',{revision:controls.revision,preferences:draft},true)}>保存设置</button>
+        <button type="button" disabled={busy||!!controls.loadError}
+          onClick={() => void run('set_capture_shortcuts_paused',{paused:!controls.paused})}>
+          {controls.paused?'恢复全局热键':'暂停全局热键'}
+        </button>
+        <button type="button" disabled={busy||!!controls.loadError||controls.paused}
+          onClick={() => void run('retry_global_shortcut')}>重试注册</button>
+      </div>
+    </>}
+    {(notice||controls?.loadError||controls?.notice) &&
+      <p role="status">{notice||controls?.loadError||controls?.notice}</p>}
+  </details>;
+}

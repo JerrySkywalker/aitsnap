@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRect } from './LiveCapturePreview';
+import type { CaptureOutput, ControlSelection } from './CaptureControls';
 
 type Region = { name:string; enabled:boolean; rect:CaptureRect };
-type Route = 'save'|'copy'|'save_and_copy';
 type Revision = { id:string; name:string; savedAtUnixMs:number };
 type OpenProfile = { profile:{regions:Region[]}; matchesCurrentLayout:boolean };
 type RegionResult = { name:string; asset:{id:string}|null; copied:boolean; saveError:string|null; copyError:string|null };
 type Result = { captureDurationMs:number; regions:RegionResult[] };
 const errorText = (error:unknown) => typeof error === 'string'?error:'采集批次操作失败。';
 
-export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, onAssetsSaved}: {
+export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved}: {
   rect:CaptureRect;
   selectionEpoch:number;
   layoutEpoch:number;
   context:string;
   disabled:boolean;
+  controlSelection:ControlSelection|null;
   onAssetsSaved:()=>Promise<void>;
 }) {
   const [regions,setRegions]=useState<Region[]>([]);
@@ -24,11 +25,13 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
   const [revisions,setRevisions]=useState<Revision[]>([]);
   const [profileName,setProfileName]=useState('');
   const [profileId,setProfileId]=useState('');
-  const [route,setRoute]=useState<Route>('save');
+  const [route,setRoute]=useState<CaptureOutput>('save');
   const [copyIndex,setCopyIndex]=useState<number|null>(null);
   const [result,setResult]=useState<Result|null>(null);
   const [notice,setNotice]=useState('');
   const [working,setWorking]=useState(false);
+  const details=useRef<HTMLDetailsElement>(null);
+  const selectedByControls=useRef<ControlSelection|null>(null);
   const calibrated=confirmedLayout===layoutEpoch && layoutEpoch>0;
   const busy=disabled||working;
   const copies=route!=='save';
@@ -44,13 +47,13 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     return ()=>{live=false;};
   },[]);
 
-  const run=async(action:()=>Promise<void>)=>{
+  const run=useCallback(async(action:()=>Promise<void>)=>{
     if(busy)return;
     setWorking(true);
     try{ await action(); }
     catch(error){setNotice(errorText(error));}
     finally{setWorking(false);}
-  };
+  },[busy]);
 
   const add=()=>{
     const names=new Set(regions.map(region=>region.name));
@@ -76,17 +79,35 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     setNotice('已保存采集配置。');
   });
 
-  const open=()=>void run(async()=>{
-    const row=revisions.find(item=>item.id===profileId);
-    if(!row)return;
+  const loadProfile=useCallback(async(id:string,output:CaptureOutput|null=null)=>{
+    let row=revisions.find(item=>item.id===id);
+    if(!row){
+      const rows=await invoke<Revision[]>('capture_profiles');
+      setRevisions(rows);
+      row=rows.find(item=>item.id===id);
+    }
+    if(!row)throw '所选采集配置不可用。';
     const next=await invoke<OpenProfile>('open_capture_profile',{id:row.id,layoutEpoch});
     setRegions(next.profile.regions);
     setProfileName(row.name);
+    setProfileId(row.id);
     setConfirmedLayout(next.matchesCurrentLayout?layoutEpoch:null);
+    if(output)setRoute(output);
     setCopyIndex(null);
     setResult(null);
     setNotice(next.matchesCurrentLayout?'已载入采集配置。':'显示布局已变化。请核对每个区域的物理坐标，再确认使用当前布局。');
-  });
+  },[layoutEpoch,revisions]);
+
+  const open=()=>void run(()=>loadProfile(profileId));
+
+  useEffect(()=>{
+    if(!controlSelection||selectedByControls.current===controlSelection||busy)return;
+    if(controlSelection.profileId&&!layoutEpoch)return;
+    selectedByControls.current=controlSelection;
+    if(details.current)details.current.open=true;
+    const {profileId,route}=controlSelection;
+    if(profileId)void run(()=>loadProfile(profileId,route));
+  },[controlSelection,busy,layoutEpoch,loadProfile,run]);
 
   const capture=()=>void run(async()=>{
     setResult(null);
@@ -97,7 +118,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     if(next.regions.some(item=>item.asset))await onAssetsSaved();
   });
 
-  return <details className="capture-batch">
+  return <details ref={details} className="capture-batch">
     <summary>多区域采集</summary>
     <button type="button" disabled={busy||!selectionReady||regions.length>=16} onClick={add}>加入当前选区</button>
 
@@ -117,7 +138,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     {regions.length>0&&!calibrated&&<button type="button" disabled={busy||!layoutEpoch}
       onClick={()=>{setConfirmedLayout(layoutEpoch);setNotice('已按当前显示布局确认区域。');}}>已核对这些区域，使用当前显示布局</button>}
 
-    <label>批次输出<select disabled={busy} value={route} onChange={event=>setRoute(event.target.value as Route)}>
+    <label>批次输出<select disabled={busy} value={route} onChange={event=>setRoute(event.target.value as CaptureOutput)}>
       <option value="save">保存原图</option>
       <option value="copy">复制一张</option>
       <option value="save_and_copy">保存原图并复制一张</option>

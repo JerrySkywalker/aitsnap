@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod batch;
+mod chrome;
 mod hotkey;
 mod preview;
 
@@ -27,12 +28,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{
-    AppHandle, Manager, State, WebviewWindow,
-    ipc::Response,
-    menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-};
+use tauri::{AppHandle, Manager, State, WebviewWindow, ipc::Response};
 
 struct LatestCapture {
     id: String,
@@ -46,7 +42,6 @@ struct Project {
     latest: Mutex<Option<LatestCapture>>,
     clipboard_copy: Mutex<()>,
     preview: Mutex<preview::LivePreview>,
-    hotkey: Mutex<Option<hotkey::Hotkey>>,
 }
 
 type UiResult<T> = Result<T, String>;
@@ -72,22 +67,6 @@ fn with_hidden_workbench<T>(
     result
 }
 
-fn front(app: &AppHandle) {
-    let project = app.try_state::<Project>();
-    let _foreground_permission = match project.as_ref() {
-        Some(state) => match state.capture.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(_) => return,
-        },
-        None => None,
-    };
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CaptureOptions {
@@ -98,7 +77,7 @@ struct CaptureOptions {
 }
 
 #[tauri::command]
-async fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> {
+async fn capture_options(app: AppHandle, state: State<'_, Project>) -> UiResult<CaptureOptions> {
     let (current, layout_epoch) = {
         let mut layout = state.layout.lock().map_err(|_| "显示布局当前不可用。")?;
         let displays = displays().map_err(|error| error.to_string())?;
@@ -110,12 +89,7 @@ async fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> 
     Ok(CaptureOptions {
         displays: current,
         layout_epoch,
-        global_shortcut_active: state
-            .hotkey
-            .lock()
-            .map_err(|_| "热键状态不可用。")?
-            .as_ref()
-            .is_some_and(hotkey::Hotkey::is_active),
+        global_shortcut_active: chrome::shortcut_active(&app),
         clipboard_capture_id: state
             .latest
             .lock()
@@ -123,21 +97,6 @@ async fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> 
             .as_ref()
             .map(|capture| capture.id.clone()),
     })
-}
-
-#[tauri::command]
-async fn retry_global_shortcut(app: AppHandle) -> UiResult<bool> {
-    background(move || {
-        let state = app.state::<Project>();
-        let mut shortcut = state.hotkey.lock().map_err(|_| "热键状态不可用。")?;
-        if shortcut.as_ref().is_some_and(hotkey::Hotkey::is_active) {
-            return Ok(true);
-        }
-        shortcut.take();
-        *shortcut = hotkey::register(app.clone());
-        Ok(shortcut.is_some())
-    })
-    .await
 }
 
 #[tauri::command]
@@ -369,6 +328,7 @@ fn main() {
         }
     };
     let result = tauri::Builder::default()
+        .on_window_event(chrome::window_event)
         .setup(move |app| {
             let allow_create = override_path.is_none();
             let root = match &override_path {
@@ -376,22 +336,6 @@ fn main() {
                 None => app.path().app_local_data_dir()?,
             };
             let workspace = Workspace::ensure_root(root, allow_create)?;
-            let show = MenuItem::with_id(app, "show", "打开 AITSnap Modern", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
-            let mut tray = TrayIconBuilder::with_id("aitsnap-modern")
-                .menu(&menu)
-                .tooltip("AITSnap Modern")
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => front(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                });
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.build(app)?;
-            let shortcut = hotkey::register(app.handle().clone());
             app.manage(Project {
                 workspace,
                 layout: Mutex::new(DisplayLayout::default()),
@@ -399,13 +343,18 @@ fn main() {
                 latest: Mutex::new(None),
                 clipboard_copy: Mutex::new(()),
                 preview: Mutex::new(preview::LivePreview::default()),
-                hotkey: Mutex::new(shortcut),
             });
+            let project = app.state::<Project>();
+            chrome::initialize(app, &project.workspace)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             capture_options,
-            retry_global_shortcut,
+            chrome::retry_global_shortcut,
+            chrome::capture_controls,
+            chrome::take_capture_control_selection,
+            chrome::update_capture_controls,
+            chrome::set_capture_shortcuts_paused,
             preview::start_live_preview,
             preview::read_live_preview,
             preview::stop_live_preview,
@@ -439,11 +388,7 @@ fn main() {
     match result {
         Ok(app) => app.run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
-                if let Some(state) = app.try_state::<Project>() {
-                    if let Ok(mut shortcut) = state.hotkey.lock() {
-                        shortcut.take();
-                    }
-                }
+                chrome::release(app);
             }
         }),
         Err(error) => eprintln!("AITSnap Modern failed: {error}"),
