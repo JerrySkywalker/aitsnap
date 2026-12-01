@@ -3,6 +3,10 @@ identifier = "snap-local-commands"
 description = "Commands available to the bundled application window."
 commands.allow = [
   "workbench_window",
+  "legacy_settings_sources",
+  "preview_legacy_settings",
+  "apply_legacy_preferences",
+  "save_legacy_capture_profile",
   "capture_options",
   "retry_global_shortcut",
   "capture_controls",

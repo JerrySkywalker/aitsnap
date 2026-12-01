@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import { useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import type { CaptureRect } from './LiveCapturePreview';
+
+type Source = {archive: string; sha256: string; schemaVersion: number};
+type Region = {name: string; enabled: boolean; rect: CaptureRect};
+type Profile = {index: number; name: string; regions: Region[]};
+type Review = {
+  archived: {
+    source: Source;
+    startInTray: boolean | null;
+    previewFps: number | null;
+    profiles: Profile[];
+    archivedOnly: string[];
+  };
+  target: {revision: string; startInTray: boolean; previewFps: number};
+  layoutEpoch: number | null;
+  profileIssues: (string | null)[];
+};
+
+const describeStartup = (enabled: boolean) => enabled ? '进入通知区域' : '显示工作台';
+
+export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfileSaved}: {
+  disabled: boolean;
+  onPreferencesApplied: (revision: string, startup: boolean | undefined) => Promise<void>;
+  onProfileSaved: () => void;
+}) {
+  const [sources, setSources] = useState<Source[] | null>(null);
+  const [selected, setSelected] = useState('');
+  const [review, setReview] = useState<Review | null>(null);
+  const [profileIndex, setProfileIndex] = useState('');
+  const [startup, setStartup] = useState(false);
+  const [previewRate, setPreviewRate] = useState(false);
+  const [working, setWorking] = useState(false);
+  const [notice, setNotice] = useState('');
+  const busy = disabled || working;
+  const source = sources?.find(item => item.archive === selected);
+  const profile = review?.archived.profiles.find(item => String(item.index) === profileIndex);
+  const issue = profile && review?.profileIssues[profile.index];
+
+  const run = async (action: () => Promise<void>) => {
+    setWorking(true);
+    setNotice('');
+    try {
+      await action();
+    } catch (error) {
+      setNotice(typeof error === 'string' ? error : '旧设置迁移无法完成。');
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const list = () => void run(async () => {
+    setReview(null);
+    setSelected('');
+    setSources(await invoke<Source[]>('legacy_settings_sources'));
+  });
+
+  const preview = () => void run(async () => {
+    if (!source) return;
+    setReview(null);
+    setProfileIndex('');
+    setStartup(false);
+    setPreviewRate(false);
+    setReview(await invoke<Review>('preview_legacy_settings', {source}));
+  });
+
+  const apply = () => void run(async () => {
+    if (!review) return;
+    const revision = await invoke<string | null>('apply_legacy_preferences', {
+      source: review.archived.source, revision: review.target.revision, choice: {startup, previewRate},
+    });
+    if (revision === null) {
+      setNotice('已取消迁移。');
+      return;
+    }
+    setReview(null);
+    setStartup(false);
+    setPreviewRate(false);
+    setNotice('已迁移所选偏好。');
+    await onPreferencesApplied(revision, startup ? review.archived.startInTray ?? undefined : undefined);
+  });
+
+  const saveProfile = () => void run(async () => {
+    if (!review || !profile || review.layoutEpoch === null || issue) return;
+    const saved = await invoke<{id: string; name: string} | null>('save_legacy_capture_profile', {
+      source: review.archived.source, index: profile.index, layoutEpoch: review.layoutEpoch,
+    });
+    if (!saved) {
+      setNotice('已取消迁移。');
+      return;
+    }
+    onProfileSaved();
+    setNotice('已保存新配置「' + saved.name + '」。可在多区域采集内选择载入。');
+  });
+
+  return <details className="legacy-settings">
+    <summary>迁移已归档的旧设置</summary>
+    <button type="button" disabled={busy} onClick={list}>查找工作区内的旧设置</button>
+    {sources?.length === 0 && <p>本工作区没有旧设置归档。先用配套的旧工作区迁移工具导入明确选定的文件。</p>}
+    {!!sources?.length && <>
+      <label>旧设置归档<select value={selected} disabled={busy} onChange={event => {
+        setSelected(event.target.value);
+        setReview(null);
+      }}>
+        <option value="">选择一个归档</option>
+        {sources.map(item => <option key={item.archive} value={item.archive}>
+          {item.archive} · schema {item.schemaVersion} · {item.sha256.slice(0, 12)}
+        </option>)}
+      </select></label>
+      <button type="button" disabled={busy || !source} onClick={preview}>预览旧设置转换</button>
+    </>}
+    {review && <>
+      <p>来源 SHA-256 <code>{review.archived.source.sha256}</code></p>
+      <fieldset disabled={busy}>
+        <legend>可应用的偏好</legend>
+        {review.archived.startInTray !== null && <label className="check">
+          <input type="checkbox" checked={startup} onChange={event => setStartup(event.target.checked)}/>
+          启动显示 · {describeStartup(review.target.startInTray)} → {describeStartup(review.archived.startInTray)}
+        </label>}
+        {review.archived.previewFps !== null && <label className="check">
+          <input type="checkbox" checked={previewRate} onChange={event => setPreviewRate(event.target.checked)}/>
+          手动实时预览默认速度 · {review.target.previewFps} → {review.archived.previewFps} 帧/秒
+        </label>}
+        {review.archived.startInTray === null && review.archived.previewFps === null &&
+          <p>此归档没有可直接应用的启动或预览速度设置。</p>}
+        <button type="button" disabled={!startup && !previewRate} onClick={apply}>应用所选偏好</button>
+      </fieldset>
+      <label>旧采集配置<select value={profileIndex} disabled={busy} onChange={event => setProfileIndex(event.target.value)}>
+        <option value="">选择一个配置</option>
+        {review.archived.profiles.map(item => <option key={item.index} value={item.index}>{item.name}</option>)}
+      </select></label>
+      {profile && <>
+        {issue ? <p role="status">{issue}</p> : <p>归档的显示器标识与物理边界和当前布局一致。</p>}
+        {!!profile.regions.length && <ul>{profile.regions.map(item => <li key={item.name}>
+          {item.name} · {item.enabled ? '启用' : '禁用'} · ({item.rect.x}, {item.rect.y}) · {item.rect.width} × {item.rect.height}
+        </li>)}</ul>}
+        <button type="button" disabled={busy || !!issue || review.layoutEpoch === null} onClick={saveProfile}>
+          保存为新的采集配置
+        </button>
+      </>}
+      {!!review.archived.archivedOnly.length && <details>
+        <summary>仅保留在归档中的字段</summary>
+        <p>{review.archived.archivedOnly.join('、')}</p>
+      </details>}
+    </>}
+    {notice && <p role="status">{notice}</p>}
+  </details>;
+}

@@ -104,9 +104,12 @@ input { width:100%; min-width:0; }
 .hint { color:#bfd2e7; }
 .live-capture-preview { display:grid; gap:8px; }
 .live-capture-preview canvas { display:block; max-width:100%; height:auto; border:1px solid #455970; border-radius:6px; }
-.capture-batch { display:grid; padding:10px; border:1px solid #455970; border-radius:6px; }
-.capture-batch > * + * { margin-top:8px; }
-.capture-batch summary { cursor:pointer; font-weight:650; }
+.capture-batch,.legacy-settings { display:grid; padding:10px; border:1px solid #455970; border-radius:6px; }
+.capture-batch > * + *,.legacy-settings > * + * { margin-top:8px; }
+.capture-batch summary,.legacy-settings summary { cursor:pointer; font-weight:650; }
+.legacy-settings code { overflow-wrap:anywhere; }
+.legacy-settings .check { display:flex; align-items:center; gap:6px; }
+.legacy-settings .check input { width:auto; }
 .capture-region-list { display:grid; gap:8px; padding-left:18px; }
 .capture-region-list li { padding:6px; }
 .capture-region-list .check { display:flex; align-items:center; gap:6px; }

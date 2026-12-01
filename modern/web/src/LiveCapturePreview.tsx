@@ -7,15 +7,18 @@ type Rate = 'low' | 'standard' | 'smooth';
 const interval: Record<Rate, number> = {low: 1000, standard: 500, smooth: 200};
 type Active = { id:number; rect:CaptureRect; epoch:number; rate:Rate };
 
-export function LiveCapturePreview({rect, epoch, disabled}: {
+export function LiveCapturePreview({rect, epoch, disabled, preferredFps}: {
   rect:CaptureRect;
   epoch:number;
   disabled:boolean;
+  preferredFps:number;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [preview,setPreview] = useState<Active|null>(null);
   const [starting,setStarting] = useState(false);
-  const [rate,setRate] = useState<Rate>('standard');
+  const preferred: Rate = preferredFps === 1 ? 'low' : preferredFps === 5 ? 'smooth' : 'standard';
+  const [rateSelection, setRateSelection] = useState<{defaultRate:Rate; applied:Rate} | null>(null);
+  const rate = rateSelection?.defaultRate === preferred ? rateSelection.applied : preferred;
   const [detached,setDetached] = useState(false);
   const [status,setStatus] = useState('');
   const current = preview?.rect === rect && preview.epoch === epoch;
@@ -84,7 +87,7 @@ export function LiveCapturePreview({rect, epoch, disabled}: {
       <canvas ref={canvas} width={preview.rect.width} height={preview.rect.height} aria-label="所选区域实时预览"/>
     </> : <>
       <label>预览速度<select value={rate} disabled={disabled || starting}
-        onChange={event => setRate(event.target.value as Rate)}>
+        onChange={event => setRateSelection({defaultRate:preferred, applied:event.target.value as Rate})}>
         <option value="low">低速 · 1 帧/秒</option>
         <option value="standard">标准 · 2 帧/秒</option>
         <option value="smooth">流畅 · 5 帧/秒</option>

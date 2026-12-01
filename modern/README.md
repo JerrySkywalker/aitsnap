@@ -40,4 +40,4 @@ Queue original images and rendered scenes, then select a local DOCX to create or
 
 The Windows x64 candidate includes aitsnap-legacy-import.exe. It imports selected old files into a new workspace and reports the original and imported file hashes. See LEGACY-IMPORT.md in the installation or portable directory. [Migration guide in the source tree](src-tauri/project-core/LEGACY-IMPORT.md)
 
-Windows x64 候选包含独立迁移工具 aitsnap-legacy-import.exe。将选定的旧文件导入新工作区后，可核对原件与导入文件的摘要。操作步骤见安装或便携目录中的 LEGACY-IMPORT.md。[源码中的迁移说明](src-tauri/project-core/LEGACY-IMPORT.md)
+Windows x64 候选包含独立迁移工具 aitsnap-legacy-import.exe。将选定的旧文件导入新工作区后，可核对原件与导入文件的摘要。打开显式工作区后，可在截图区域的「迁移已归档的旧设置」中预览并应用支持的偏好。操作步骤见安装或便携目录中的 LEGACY-IMPORT.md。[源码中的迁移说明](src-tauri/project-core/LEGACY-IMPORT.md)

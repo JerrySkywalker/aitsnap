@@ -4,6 +4,7 @@
 mod batch;
 mod chrome;
 mod hotkey;
+mod legacy_settings;
 mod output;
 mod preview;
 
@@ -98,6 +99,7 @@ struct CaptureOptions {
     displays: Vec<Display>,
     layout_epoch: u32,
     global_shortcut_active: bool,
+    preferred_preview_fps: u8,
     clipboard_capture_id: Option<String>,
 }
 
@@ -115,6 +117,7 @@ async fn capture_options(app: AppHandle, state: State<'_, Project>) -> UiResult<
         displays: current,
         layout_epoch,
         global_shortcut_active: chrome::shortcut_active(&app),
+        preferred_preview_fps: chrome::preview_fps(&app),
         clipboard_capture_id: state
             .latest
             .lock()
@@ -464,6 +467,10 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             chrome::workbench_window,
+            legacy_settings::legacy_settings_sources,
+            legacy_settings::preview_legacy_settings,
+            legacy_settings::apply_legacy_preferences,
+            legacy_settings::save_legacy_capture_profile,
             capture_options,
             chrome::retry_global_shortcut,
             chrome::capture_controls,

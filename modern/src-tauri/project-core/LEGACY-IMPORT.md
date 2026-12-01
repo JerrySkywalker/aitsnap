@@ -16,7 +16,19 @@ aitsnap-modern --workspace-dir 'C:\AITSnap\Migrated'
 
 The importer reads settings schemas 1–6, scene templates and batch manifests at schema 1, legacy sequence catalogs, execution events v1/v2, saved context receipts and context exports, and individual Word job records at schema 1. It resolves both batch-relative and fixed-hierarchy flat paths. Original retained captures become loadable Modern assets. Exact JSON and original, composite, and Word display copy bytes are retained under `legacy/`. The receipt identifies the old and new digests separately. Inspection reads every archived record and imported original, checks the recorded digests and reports a failure if any asset has changed.
 
-Legacy paths, report jobs and hotkeys are retained as data. The importer grants them no runtime permission. The historical settings remain archived for inspection. Modern uses its existing display, hotkey and report controls. Scene templates can be rendered from their imported batch with `--render <workspace> <batch-id> <scene-id> <new-output.png>`. The renderer uses the selected template revision and retained original image digests. It applies crop, aspect fit, rotation, visibility and stacking. Skips and placeholders remain explicit in the result.
+Legacy paths, report jobs and hotkeys are retained as data. The importer grants them no runtime permission. Modern previews and selectively applies supported preferences from the verified settings archive. Scene templates can be rendered from their imported batch with `--render <workspace> <batch-id> <scene-id> <new-output.png>`. The renderer uses the selected template revision and retained original image digests. It applies crop, aspect fit, rotation, visibility and stacking. Skips and placeholders remain explicit in the result.
+
+Open the new workspace with aitsnap-modern --workspace-dir. In the capture pane open **迁移已归档的旧设置** and select an archived settings file. Preview the source SHA-256 and each proposed change before selecting and confirming the values to apply. Modern rechecks the archive digest and the saved preferences revision after confirmation.
+
+| Legacy field | Modern operation |
+| --- | --- |
+| startInTray | Apply the startup visibility preference. Current tray availability still governs whether the next startup can hide the workbench. |
+| livePreview.fps | Apply a default of 1, 2 or 5 frames per second for the manual preview. Starting preview still requires its own selection and consent. |
+| profiles | Save one selected profile as an inactive revision when its display IDs and physical bounds match the current layout. It retains region names, enabled flags and signed physical rectangles, with current DPI stored in the new calibration. A rotated, missing or incompatible saved calibration needs manual review. |
+| Output paths, image format, filename template, output routing, hotkeys, clipboard source, sequence/context values, selected scenes and Word options | Keep the values in the exact legacy archive. Choose Modern routes and bindings separately where the application supports them. |
+| Appearance, legacy follow-screen, auto-preview and per-region display numbering | Keep the original values in the archive for inspection. |
+
+A saved imported profile records the source archive, complete SHA-256, schema and profile index. Saving the same reviewed record against the same calibration returns the existing Modern revision. Capture uses a separate configuration load and the usual authorization. Startup and preview rate retain their individual source identities in the saved preferences revision.
 
 The importer stages a new workspace on the selected local volume. Existing destinations stay intact. Validation failure rolls back the files and directories created by the importer. If final publication is blocked or recovery encounters a foreign entry, the importer preserves the pending stage for inspection. The prior source documents and images remain unchanged. One request accepts up to 64 documents and 512 MiB of archived input; the Modern image limits remain in effect.
 
@@ -25,3 +37,7 @@ The importer stages a new workspace on the selected local volume. Existing desti
 ## 迁移说明
 
 从候选安装目录或便携包解压目录运行 aitsnap-legacy-import.exe。参数只接受显式选定的旧文件。新工作区应放在已存在的本机目录下，并使用新的名称。迁移后先检查旧文件与导入文件的摘要，再用 aitsnap-modern --workspace-dir 打开新工作区。原始文件会保留，历史路径和 Word 作业需要在新版界面重新确认才能使用。导入校验失败会回滚本次写入。若最终发布受阻，可在父目录检查保留的 .aitsnap-import-pending-…。
+
+### 应用已归档的旧设置
+
+使用显式工作区打开 Modern 后，在截图区域展开「迁移已归档的旧设置」，选择并预览归档。可单独核对并应用启动显示和手动预览的 1、2 或 5 帧/秒。点击应用后还需原生确认。只有旧显示器标识与物理边界均匹配当前布局时，才能将所选采集配置保存为新版本，之后可在多区域采集中另行载入。旧路径、文件命名、热键、剪贴板来源、自动预览、外观、场景选取及 Word 路由均保存在原始归档。

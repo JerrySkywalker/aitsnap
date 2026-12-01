@@ -47,15 +47,20 @@ function registrationText(registration:Registration, missingProfile:boolean) {
 
 const message = (error:unknown) => typeof error === 'string' ? error : '无法完成热键和托盘操作。';
 
-export function CaptureControls({disabled, onSelection}: {
+export function CaptureControls({disabled, onSelection, legacyStartup}: {
   disabled:boolean;
   onSelection:(selection:ControlSelection)=>void;
+  legacyStartup:{revision:string; value:boolean}|null;
 }) {
   const [controls,setControls] = useState<Controls|null>(null);
   const [draft,setDraft] = useState<Preferences|null>(null);
   const [profiles,setProfiles] = useState<Profile[]>([]);
   const [working,setWorking] = useState(false);
   const [notice,setNotice] = useState('');
+
+  useEffect(() => {
+    if (legacyStartup) setDraft(current => current && {...current, startInTray:legacyStartup.value});
+  }, [legacyStartup]);
 
   const synchronizeProfiles = useCallback(async () => {
     try { setProfiles(await invoke<Profile[]>('capture_profiles')); }

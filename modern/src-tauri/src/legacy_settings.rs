@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::{
+    Project, UiResult, background,
+    chrome::{self, LegacyPreferenceTarget},
+};
+use aitsnap_capture_core::{Display, displays};
+use aitsnap_project_core::{
+    capture_profiles::CaptureProfileRevision,
+    legacy::{LegacySettingsPreview, LegacySettingsSource},
+};
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacySettingsReview {
+    archived: LegacySettingsPreview,
+    target: LegacyPreferenceTarget,
+    layout_epoch: Option<u32>,
+    profile_issues: Vec<Option<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LegacyPreferenceChoice {
+    startup: bool,
+    preview_rate: bool,
+}
+
+fn owned(window: &WebviewWindow) -> UiResult<()> {
+    if window.label() == "main" {
+        Ok(())
+    } else {
+        Err("仅工作台可迁移旧设置。".into())
+    }
+}
+
+fn current_layout(app: &AppHandle) -> UiResult<(u32, Vec<Display>)> {
+    let project = app.state::<Project>();
+    let mut layout = project.layout.lock().map_err(|_| "显示布局当前不可用。")?;
+    let current = displays().map_err(|error| error.to_string())?;
+    let epoch = layout
+        .update(current.clone())
+        .map_err(|error| error.to_string())?;
+    Ok((epoch, current))
+}
+
+fn confirm(window: &WebviewWindow, title: &str, description: String) -> bool {
+    MessageDialog::new()
+        .set_parent(window)
+        .set_title(title)
+        .set_description(description)
+        .set_buttons(MessageButtons::YesNo)
+        .show()
+        == MessageDialogResult::Yes
+}
+
+fn resolve(
+    archived: &LegacySettingsPreview,
+    choice: &LegacyPreferenceChoice,
+) -> UiResult<(Option<bool>, Option<u8>)> {
+    let startup = if choice.startup {
+        Some(
+            archived
+                .start_in_tray
+                .ok_or("旧设置没有可迁移的启动偏好。")?,
+        )
+    } else {
+        None
+    };
+    let rate = if choice.preview_rate {
+        Some(archived.preview_fps.ok_or("旧设置没有可迁移的预览速度。")?)
+    } else {
+        None
+    };
+    if startup.is_none() && rate.is_none() {
+        return Err("请选择要迁移的设置。".into());
+    }
+    Ok((startup, rate))
+}
+
+#[tauri::command]
+pub async fn legacy_settings_sources(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> UiResult<Vec<LegacySettingsSource>> {
+    owned(&window)?;
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .legacy_settings_sources()
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn preview_legacy_settings(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: LegacySettingsSource,
+) -> UiResult<LegacySettingsReview> {
+    owned(&window)?;
+    background(move || {
+        let archived = app
+            .state::<Project>()
+            .workspace
+            .preview_legacy_settings(&source)
+            .map_err(|error| error.to_string())?;
+        let layout = current_layout(&app).ok();
+        let profile_issues = archived
+            .profiles
+            .iter()
+            .map(|profile| match &layout {
+                Some((_, displays)) => profile
+                    .calibrated_profile(displays.clone())
+                    .err()
+                    .map(|error| error.to_string()),
+                None => Some("无法核对当前显示布局。".into()),
+            })
+            .collect();
+        Ok(LegacySettingsReview {
+            archived,
+            target: chrome::legacy_preference_target(&app)?,
+            layout_epoch: layout.map(|(epoch, _)| epoch),
+            profile_issues,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_legacy_preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: LegacySettingsSource,
+    revision: String,
+    choice: LegacyPreferenceChoice,
+) -> UiResult<Option<String>> {
+    owned(&window)?;
+    background(move || {
+        let project = app.state::<Project>();
+        let archived = project
+            .workspace
+            .preview_legacy_settings(&source)
+            .map_err(|error| error.to_string())?;
+        let (startup, rate) = resolve(&archived, &choice)?;
+        let mut settings = Vec::new();
+        if let Some(value) = startup {
+            settings.push(if value {
+                "启动时进入通知区域".to_owned()
+            } else {
+                "启动时显示工作台".to_owned()
+            });
+        }
+        if let Some(value) = rate {
+            settings.push(format!("手动实时预览默认速度：{value} 帧/秒"));
+        }
+        if !confirm(
+            &window,
+            "确认应用旧设置",
+            format!(
+                "{}\n旧版 schema {} · {}\n\n{}",
+                source.archive,
+                source.schema_version,
+                &source.sha256[..12],
+                settings.join("\n"),
+            ),
+        ) {
+            return Ok(None);
+        }
+        let archived = project
+            .workspace
+            .preview_legacy_settings(&source)
+            .map_err(|error| error.to_string())?;
+        let (startup, rate) = resolve(&archived, &choice)?;
+        chrome::apply_legacy_preferences(&app, &revision, &source, startup, rate).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_legacy_capture_profile(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: LegacySettingsSource,
+    index: usize,
+    layout_epoch: u32,
+) -> UiResult<Option<CaptureProfileRevision>> {
+    owned(&window)?;
+    background(move || {
+        let project = app.state::<Project>();
+        let archived = project.workspace.preview_legacy_settings(&source)
+            .map_err(|error| error.to_string())?;
+        let profile = archived.profiles.get(index).ok_or("未知的旧采集配置。")?;
+        let (epoch, displays) = current_layout(&app)?;
+        if epoch != layout_epoch {
+            return Err("显示布局已变化。请重新检查旧配置预览。".into());
+        }
+        let current = profile.calibrated_profile(displays).map_err(|error| error.to_string())?;
+        if !confirm(&window, "确认保存旧采集配置", format!(
+            "将「{}」的 {} 个区域保存为工作区中的新配置版本。\n归档 {} · {}\n\n需要另行载入配置才能使用。",
+            profile.name, current.regions.len(), source.archive, &source.sha256[..12],
+        )) {
+            return Ok(None);
+        }
+        let (epoch, displays) = current_layout(&app)?;
+        if epoch != layout_epoch || displays != current.displays {
+            return Err("显示布局已变化。请重新检查旧配置预览。".into());
+        }
+        project.workspace.save_legacy_capture_profile(&source, index, displays)
+            .map(Some).map_err(|error| error.to_string())
+    }).await
+}

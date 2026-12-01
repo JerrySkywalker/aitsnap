@@ -14,7 +14,7 @@ const historyLabels = {captured:'已处理',failed:'捕获失败',interrupted:'�
 const routeLabels = {save:'保存',copy:'复制',save_and_copy:'保存和复制'};
 const errorText = (error:unknown) => typeof error === 'string'?error:'采集批次操作失败。';
 
-export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved}: {
+export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved, importedProfileCount}: {
   rect:CaptureRect;
   selectionEpoch:number;
   layoutEpoch:number;
@@ -22,6 +22,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
   disabled:boolean;
   controlSelection:ControlSelection|null;
   onAssetsSaved:()=>Promise<void>;
+  importedProfileCount:number;
 }) {
   const [regions,setRegions]=useState<Region[]>([]);
   const [confirmedLayout,setConfirmedLayout]=useState<number|null>(null);
@@ -49,7 +50,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
       if(live)setNotice(errorText(error));
     });
     return ()=>{live=false;};
-  },[]);
+  },[importedProfileCount]);
 
   const run=useCallback(async(action:()=>Promise<void>)=>{
     if(busy)return;

@@ -46,12 +46,31 @@ pub struct CaptureProfileRevision {
     pub saved_at_unix_ms: u64,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyProfileOrigin {
+    source: crate::legacy::LegacySettingsSource,
+    profile_index: usize,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ProfileRecord {
     schema_version: u8,
     revision: CaptureProfileRevision,
     profile: CaptureProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_origin: Option<LegacyProfileOrigin>,
+}
+
+fn legacy_profile_id(
+    name: &str,
+    profile: &CaptureProfile,
+    origin: &LegacyProfileOrigin,
+) -> Result<String, ProjectError> {
+    let identity = serde_json::to_vec(&("legacy-capture-profile", name, profile, origin))
+        .map_err(|_| ProjectError::Integrity("legacy capture profile origin cannot be encoded"))?;
+    Ok(storage::sha256(&identity))
 }
 
 fn valid_name(value: &str) -> bool {
@@ -201,6 +220,13 @@ fn read_record(directory: &storage::Directory, id: &str) -> Result<ProfileRecord
     }
     validate(&record.profile)
         .map_err(|_| ProjectError::Integrity("saved capture profile contents are invalid"))?;
+    if let Some(origin) = &record.legacy_origin
+        && legacy_profile_id(&record.revision.name, &record.profile, origin)? != id
+    {
+        return Err(ProjectError::Integrity(
+            "legacy capture profile provenance changed",
+        ));
+    }
     Ok(record)
 }
 
@@ -211,14 +237,50 @@ impl Workspace {
         name: &str,
         profile: CaptureProfile,
     ) -> Result<CaptureProfileRevision, ProjectError> {
+        self.save_profile_record(name, profile, None)
+    }
+
+    /// Materialize a reviewed legacy profile as an inactive Modern revision.
+    pub fn save_legacy_capture_profile(
+        &self,
+        source: &crate::legacy::LegacySettingsSource,
+        index: usize,
+        displays: Vec<Display>,
+    ) -> Result<CaptureProfileRevision, ProjectError> {
+        let preview = self.preview_legacy_settings(source)?;
+        let selected = preview
+            .profiles
+            .get(index)
+            .ok_or(ProjectError::Invalid("unknown legacy capture profile"))?;
+        let profile = selected.calibrated_profile(displays)?;
+        self.save_profile_record(
+            &selected.name,
+            profile,
+            Some(LegacyProfileOrigin {
+                source: source.clone(),
+                profile_index: index,
+            }),
+        )
+    }
+
+    fn save_profile_record(
+        &self,
+        name: &str,
+        profile: CaptureProfile,
+        legacy_origin: Option<LegacyProfileOrigin>,
+    ) -> Result<CaptureProfileRevision, ProjectError> {
         let name = name.trim();
         if !valid_name(name) {
             return Err(ProjectError::Invalid("capture profile name is invalid"));
         }
         validate(&profile)?;
         let saved_at_unix_ms = timestamp()?;
+        let id = match &legacy_origin {
+            Some(origin) => legacy_profile_id(name, &profile, origin)?,
+            None => new_id("capture-profile", saved_at_unix_ms),
+        };
         let revision = CaptureProfileRevision {
-            id: new_id("capture-profile", saved_at_unix_ms),
+            id,
             name: name.to_owned(),
             saved_at_unix_ms,
         };
@@ -226,6 +288,7 @@ impl Workspace {
             schema_version: SCHEMA_VERSION,
             revision: revision.clone(),
             profile,
+            legacy_origin,
         };
         let bytes = serde_json::to_vec(&record)
             .map_err(|_| ProjectError::Integrity("capture profile could not be encoded"))?;
@@ -240,12 +303,25 @@ impl Workspace {
         lease
             .try_lock()
             .map_err(|_| ProjectError::Conflict("capture profile history is busy"))?;
+        let file = format!("{}.json", revision.id);
+        if record.legacy_origin.is_some() && directory.exists(OsStr::new(&file))? {
+            let saved = read_record(&directory, &revision.id)?;
+            if saved.legacy_origin != record.legacy_origin
+                || saved.profile != record.profile
+                || saved.revision.name != name
+            {
+                return Err(ProjectError::Integrity(
+                    "existing migrated capture profile does not match",
+                ));
+            }
+            return Ok(saved.revision);
+        }
         if directory.names(HISTORY_ENTRIES)?.len() >= HISTORY_ENTRIES {
             return Err(ProjectError::Invalid(
                 "capture profile history limit reached",
             ));
         }
-        directory.publish(OsStr::new(&format!("{}.json", revision.id)), &bytes)?;
+        directory.publish(OsStr::new(&file), &bytes)?;
         Ok(revision)
     }
 

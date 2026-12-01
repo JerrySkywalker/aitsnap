@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{Project, UiResult, background, hotkey};
-use aitsnap_project_core::Workspace;
+use aitsnap_project_core::{Workspace, legacy::LegacySettingsSource};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{
@@ -42,6 +42,25 @@ struct Binding {
     action: Action,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyPreferenceSources {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    startup: Option<LegacySettingsSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_rate: Option<LegacySettingsSource>,
+}
+
+impl LegacyPreferenceSources {
+    fn is_empty(&self) -> bool {
+        self.startup.is_none() && self.preview_rate.is_none()
+    }
+}
+
+fn default_preview_rate(value: &u8) -> bool {
+    *value == 2
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Preferences {
@@ -50,6 +69,10 @@ pub struct Preferences {
     alternate: Option<Binding>,
     start_in_tray: bool,
     minimize_to_tray: bool,
+    #[serde(skip_serializing_if = "default_preview_rate")]
+    preview_fps: u8,
+    #[serde(skip_serializing_if = "LegacyPreferenceSources::is_empty")]
+    legacy_sources: LegacyPreferenceSources,
 }
 
 impl Default for Preferences {
@@ -63,6 +86,8 @@ impl Default for Preferences {
             alternate: None,
             start_in_tray: false,
             minimize_to_tray: false,
+            preview_fps: 2,
+            legacy_sources: LegacyPreferenceSources::default(),
         }
     }
 }
@@ -72,7 +97,26 @@ impl Preferences {
         [self.primary.as_ref(), self.alternate.as_ref()]
     }
 
+    fn adopt_legacy_values(
+        &mut self,
+        source: &LegacySettingsSource,
+        startup: Option<bool>,
+        fps: Option<u8>,
+    ) {
+        if let Some(value) = startup {
+            self.start_in_tray = value;
+            self.legacy_sources.startup = Some(source.clone());
+        }
+        if let Some(value) = fps {
+            self.preview_fps = value;
+            self.legacy_sources.preview_rate = Some(source.clone());
+        }
+    }
+
     fn normalize(&mut self) -> UiResult<[Option<hotkey::Chord>; 2]> {
+        if !matches!(self.preview_fps, 1 | 2 | 5) {
+            return Err("实时预览速度无效。".into());
+        }
         if self.schema_version != SCHEMA_VERSION {
             return Err("工作区使用了未知版本的热键和托盘设置。".into());
         }
@@ -353,6 +397,13 @@ pub async fn update_capture_controls(
         if expected != runtime.revision {
             return Err("设置已更新。请重新载入后再编辑。".into());
         }
+        // General settings edits cannot supply legacy provenance.
+        preferences.preview_fps = runtime.preferences.preview_fps;
+        preferences.legacy_sources = runtime.preferences.legacy_sources.clone();
+        if preferences.start_in_tray != runtime.preferences.start_in_tray {
+            preferences.legacy_sources.startup = None;
+        }
+
         if preferences == runtime.preferences {
             return Ok(state.snapshot(&runtime));
         }
@@ -704,6 +755,71 @@ pub fn window_event(window: &Window, event: &WindowEvent) {
     }
 }
 
+pub(crate) fn preview_fps(app: &AppHandle) -> u8 {
+    app.try_state::<Chrome>()
+        .and_then(|state| {
+            state
+                .runtime
+                .try_lock()
+                .ok()
+                .map(|runtime| runtime.preferences.preview_fps)
+        })
+        .unwrap_or(2)
+}
+
+pub(crate) fn legacy_preference_target(app: &AppHandle) -> UiResult<LegacyPreferenceTarget> {
+    let state = app.state::<Chrome>();
+    let runtime = state.runtime()?;
+    Ok(LegacyPreferenceTarget {
+        revision: runtime.revision.to_string(),
+        start_in_tray: runtime.preferences.start_in_tray,
+        preview_fps: runtime.preferences.preview_fps,
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyPreferenceTarget {
+    revision: String,
+    start_in_tray: bool,
+    preview_fps: u8,
+}
+
+pub(crate) fn apply_legacy_preferences(
+    app: &AppHandle,
+    expected_revision: &str,
+    source: &LegacySettingsSource,
+    startup: Option<bool>,
+    fps: Option<u8>,
+) -> UiResult<String> {
+    let expected = expected_revision
+        .parse::<u64>()
+        .map_err(|_| "设置版本无效。")?;
+    if startup.is_none() && fps.is_none() {
+        return Err("请选择至少一项可迁移的设置。".into());
+    }
+    let state = app.state::<Chrome>();
+    let workspace = &app.state::<Project>().workspace;
+    let mut runtime = state.runtime()?;
+    runtime.ensure_editable()?;
+    if runtime.revision != expected {
+        return Err("设置已更新。请重新预览后再迁移。".into());
+    }
+    let mut preferences = runtime.preferences.clone();
+    preferences.adopt_legacy_values(source, startup, fps);
+    if preferences != runtime.preferences {
+        let revision = workspace
+            .save_capture_control_preferences(expected, &preferences)
+            .map_err(|error| error.to_string())?;
+        runtime.preferences = preferences;
+        runtime.revision = revision;
+    }
+    let revision = runtime.revision.to_string();
+    drop(runtime);
+    changed(app);
+    Ok(revision)
+}
+
 pub fn shortcut_active(app: &AppHandle) -> bool {
     app.try_state::<Chrome>().is_some_and(|chrome| {
         chrome.runtime.try_lock().is_ok_and(|runtime| {
@@ -726,6 +842,32 @@ pub fn release(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_preference_values_preserve_existing_shortcuts_and_minimize_policy() {
+        let mut preferences = Preferences::default();
+        let original = preferences.clone();
+        let source = LegacySettingsSource {
+            archive: String::from("document-0001.json"),
+            sha256: "a".repeat(64),
+            schema_version: 6,
+        };
+        preferences.adopt_legacy_values(&source, Some(true), Some(5));
+        assert!(preferences.start_in_tray);
+        assert_eq!(preferences.preview_fps, 5);
+        assert_eq!(preferences.minimize_to_tray, original.minimize_to_tray);
+        assert_eq!(preferences.bindings(), original.bindings());
+        assert_eq!(preferences.legacy_sources.startup.as_ref(), Some(&source));
+        assert_eq!(
+            preferences.legacy_sources.preview_rate.as_ref(),
+            Some(&source)
+        );
+        let readback = serde_json::to_string(&preferences).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Preferences>(&readback).unwrap(),
+            preferences
+        );
+    }
 
     #[test]
     fn fresh_press_replaces_stale_slot_without_needing_another_scheduled_callback() {

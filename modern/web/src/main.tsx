@@ -9,6 +9,7 @@ import { settleScenePublication, type SceneOutputEpoch, type ScenePublication } 
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
+import { LegacySettingsMigration } from './LegacySettingsMigration';
 import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
 import {
   defaultLayerOptions, fitLayer, groupSelection, isLayerLocked, placeSelection,
@@ -17,7 +18,7 @@ import {
 } from './sceneLayout';
 
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
-type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureId:string|null };
+type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; preferredPreviewFps:number; clipboardCaptureId:string|null };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
 type SceneRevision = { id:string; name:string; savedAtUnixMs:number };
 type ExportReceipt = { sha256:string; bytes:number; width:number; height:number };
@@ -100,7 +101,7 @@ function AssetThumbnail({asset}: {asset:Asset}) {
 }
 
 function App() {
-  const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,clipboardCaptureId:null});
+  const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,preferredPreviewFps:2,clipboardCaptureId:null});
   const [region,setRegion]=useState<Rect>(initialRect);
   const [context,setContext]=useState('');
   const [assets,setAssets]=useState<Asset[]>([]);
@@ -135,6 +136,8 @@ function App() {
   const [busy,setBusy]=useState(false);
   const [regionEpoch,setRegionEpoch]=useState(0);
   const [controlSelection,setControlSelection]=useState<ControlSelection|null>(null);
+  const [importedProfileCount,setImportedProfileCount]=useState(0);
+  const [legacyStartup,setLegacyStartup]=useState<{revision:string; value:boolean}|null>(null);
   const [outputSession, setOutputSession] = useState<SceneOutputEpoch | null>(null);
   const activeOutput = useRef<ScenePublication<Scene> | null>(null);
   const publishInFlight = useRef(false);
@@ -271,10 +274,16 @@ function App() {
           onClick={capture}>截取所选区域</button>
         <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
-        <CaptureControls disabled={busy} onSelection={setControlSelection}/>
-        <LiveCapturePreview rect={region} epoch={regionEpoch} disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch}/>
+        <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}/>
+        <LegacySettingsMigration disabled={busy} onPreferencesApplied={async (revision, startup)=>{
+          if (startup !== undefined) setLegacyStartup({revision, value:startup});
+          await refresh(false);
+        }} onProfileSaved={()=>setImportedProfileCount(value=>value+1)}/>
+        <LiveCapturePreview rect={region} epoch={regionEpoch} preferredFps={options.preferredPreviewFps}
+          disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch}/>
         <CaptureBatchPane rect={region} selectionEpoch={regionEpoch} layoutEpoch={options.layoutEpoch}
-          context={context} disabled={busy} controlSelection={controlSelection} onAssetsSaved={()=>refresh(false)}/>
+          context={context} disabled={busy} controlSelection={controlSelection}
+          importedProfileCount={importedProfileCount} onAssetsSaved={()=>refresh(false)}/>
         <h2>原图</h2>
         <button type="button" disabled={busy || !asset} onClick={() => void run(async () => {
           if (!asset) return;
