@@ -2,7 +2,7 @@
 
 use crate::{Project, UiResult, background, hotkey};
 use aitsnap_project_core::{
-    CaptureControlPreferenceSnapshot, Workspace, capture_profiles::is_capture_profile_id,
+    CaptureControlPreferenceSnapshot, Workspace, is_capture_profile_id,
     legacy::LegacySettingsSource,
 };
 use serde::{Deserialize, Serialize};

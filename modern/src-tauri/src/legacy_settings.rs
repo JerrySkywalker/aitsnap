@@ -6,7 +6,7 @@ use crate::{
 };
 use aitsnap_capture_core::{Display, displays};
 use aitsnap_project_core::{
-    capture_profiles::CaptureProfileRevision,
+    CaptureProfileRevision,
     legacy::{LegacySettingsPreview, LegacySettingsSource},
 };
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};

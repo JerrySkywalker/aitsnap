@@ -12,12 +12,12 @@ const DIRECTORY: &str = "capture-control-preferences";
 const MAX_PREFERENCES_BYTES: u64 = 8192;
 const MAX_REVISIONS: usize = 4096;
 
-/// Exact bytes of the bounded source revision reviewed before confirmation.
+/// The source revision and original read handle kept across confirmation.
+/// On Windows the handle denies writes and deletion until the review ends.
 pub struct CaptureControlPreferenceSnapshot {
     revision: u64,
     bytes: Vec<u8>,
-    #[cfg(windows)]
-    file_id: [u64; 3],
+    _record: File,
 }
 
 impl Workspace {
@@ -29,7 +29,7 @@ impl Workspace {
         if expected_revision == 0 || latest_revision(&directory)?.0 != expected_revision {
             return Err(changed_preferences());
         }
-        let (_record, bytes) = read_pinned_preferences(&directory, expected_revision)?;
+        let (record, bytes) = read_pinned_preferences(&directory, expected_revision)?;
         let value = serde_json::from_slice(&bytes).map_err(|_| {
             ProjectError::Integrity("workspace record is not valid for this format")
         })?;
@@ -37,8 +37,7 @@ impl Workspace {
             CaptureControlPreferenceSnapshot {
                 revision: expected_revision,
                 bytes,
-                #[cfg(windows)]
-                file_id: crate::storage::local_file_identity(&_record)?,
+                _record: record,
             },
             value,
         ))
@@ -104,11 +103,13 @@ impl Workspace {
                 return Err(changed_preferences());
             }
             #[cfg(windows)]
-            if snapshot.file_id != crate::storage::local_file_identity(&file)? {
+            if crate::storage::local_file_identity(&snapshot._record)?
+                != crate::storage::local_file_identity(&file)?
+            {
                 return Err(changed_preferences());
             }
-            // The pinned Windows read handle denies concurrent write/delete
-            // until the next immutable record has been published.
+            // Both the original and the checked name stay pinned across the
+            // no-clobber publication of the successor.
             Some(file)
         } else {
             None
@@ -262,6 +263,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn confirmed_snapshot_rejects_same_revision_edit_or_deletion_without_publishing() {
         for removal in [false, true] {
@@ -298,32 +300,95 @@ mod tests {
         }
     }
 
-    #[test]
     #[cfg(windows)]
-    fn confirmed_snapshot_rejects_a_same_bytes_replacement() {
+    #[test]
+    fn reviewed_handle_denies_write_delete_and_replacement_until_decline_releases_it() {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
         let folder = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(folder.path()).unwrap();
         let original = json!({"startInTray":true});
         let revision = workspace
             .save_capture_control_preferences(0, &original)
             .unwrap();
-        let (snapshot, _) = workspace
+        let (pending_confirmation, actual) = workspace
             .snapshot_capture_control_preferences::<Value>(revision)
             .unwrap();
+        assert_eq!(actual, original);
+
         let directory = folder.path().join(DIRECTORY);
         let source = directory.join(revision_name(revision));
-        let retained = directory.join("original-test-record.json");
-        let bytes = std::fs::read(&source).unwrap();
-        std::fs::rename(&source, &retained).unwrap();
-        std::fs::write(&source, &bytes).unwrap();
-        assert!(matches!(
+        let displaced = directory.join("held-existing-record.json");
+        let replacement = directory.join("replacement-record.json");
+        let original_bytes = std::fs::read(&source).unwrap();
+        std::fs::write(&replacement, &original_bytes).unwrap();
+        let write_error = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap_err();
+        assert_eq!(
+            write_error.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        assert!(std::fs::remove_file(&source).is_err());
+        assert!(std::fs::rename(&source, &displaced).is_err());
+        assert!(std::fs::rename(&replacement, &source).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(&replacement).unwrap(), original_bytes);
+
+        // The native No path returns without save and drops this exact object.
+        drop(pending_confirmation);
+        assert!(!directory.join(revision_name(revision + 1)).exists());
+        assert_eq!(
             workspace
-                .save_capture_control_preferences_checked(&snapshot, &json!({"startInTray":false})),
+                .load_capture_control_preferences::<Value>()
+                .unwrap(),
+            Some((revision, original))
+        );
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&source)
+                .unwrap(),
+        );
+        std::fs::rename(&source, &displaced).unwrap();
+        std::fs::rename(&displaced, &source).unwrap();
+    }
+
+    #[test]
+    fn pending_confirmation_rejects_a_competing_new_revision() {
+        let folder = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(folder.path()).unwrap();
+        let prior = json!({"previewFps":5});
+        let newer = json!({"previewFps":1});
+        let rollback = json!({"previewFps":2});
+        let revision = workspace
+            .save_capture_control_preferences(0, &prior)
+            .unwrap();
+        let (pending_confirmation, _) = workspace
+            .snapshot_capture_control_preferences::<Value>(revision)
+            .unwrap();
+        let competing = Workspace::open(folder.path()).unwrap();
+        let second = competing
+            .save_capture_control_preferences(revision, &newer)
+            .unwrap();
+        assert!(matches!(
+            workspace.save_capture_control_preferences_checked(&pending_confirmation, &rollback),
             Err(ProjectError::Conflict(_))
         ));
-        assert!(!directory.join(revision_name(revision + 1)).exists());
-        assert_eq!(std::fs::read(&source).unwrap(), bytes);
-        assert_eq!(std::fs::read(&retained).unwrap(), bytes);
+        assert_eq!(
+            competing
+                .load_capture_control_preferences::<Value>()
+                .unwrap(),
+            Some((second, newer))
+        );
+        assert!(
+            !folder
+                .path()
+                .join(DIRECTORY)
+                .join(revision_name(second + 1))
+                .exists()
+        );
     }
 
     #[test]

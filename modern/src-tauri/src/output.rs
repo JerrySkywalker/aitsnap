@@ -5,6 +5,7 @@ use aitsnap_project_core::Scene;
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicU32, Ordering},
+    mpsc,
 };
 use tauri::{
     AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, ipc::Response,
@@ -238,6 +239,23 @@ fn lock_output(output: &Mutex<SceneOutput>) -> UiResult<MutexGuard<'_, SceneOutp
     output.lock().map_err(|_| "场景预览不可用。".into())
 }
 
+/// Call from a background worker after dropping capture/output guards. The
+/// callback shares Tauri's owner event loop with the Destroyed listener, so
+/// live lookup and publication cannot straddle a queued native teardown.
+fn on_scene_owner<T: Send + 'static>(
+    app: &AppHandle,
+    publication: impl FnOnce(&AppHandle) -> UiResult<T> + Send + 'static,
+) -> UiResult<T> {
+    let (reply, wait) = mpsc::sync_channel(1);
+    let owner = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = reply.send(publication(&owner));
+    })
+    .map_err(|_| "场景预览窗口正在关闭。")?;
+    wait.recv()
+        .map_err(|_| "场景预览窗口正在关闭。".to_owned())?
+}
+
 fn reopen_presented_viewer(
     output: &Mutex<SceneOutput>,
     observed: &ViewerSession,
@@ -255,9 +273,9 @@ fn publish_new_viewer(
     output: &Mutex<SceneOutput>,
     lifetime: &Arc<ViewerLifetime>,
     png: Vec<u8>,
-    registered_label: Option<&str>,
+    is_registered: impl FnOnce(&ViewerLifetime) -> bool,
 ) -> UiResult<u32> {
-    if !registered_label.is_some_and(|label| lifetime.matches_label(label)) || !lifetime.is_live() {
+    if !is_registered(lifetime) || !lifetime.is_live() {
         return Err("原生预览窗口已关闭或更换。".into());
     }
     let mut output = lock_output(output)?;
@@ -353,19 +371,25 @@ pub async fn open_scene_output(
         };
         let _opening = OpeningSceneViewer::begin()?;
         let prior = lock_output(&state.scene_output)?.session.clone();
-        if let Some((prior, viewer)) = prior.as_ref().and_then(|prior| {
-            prior
-                .lifetime
-                .current_viewer(&app)
-                .map(|viewer| (prior, viewer))
-        }) {
-            return reopen_presented_viewer(&state.scene_output, prior, png, || {
-                viewer.show().map_err(|_| "无法显示场景预览。")?;
-                viewer.set_focus().map_err(|_| "无法激活场景预览。")?;
-                if prior.lifetime.current_viewer(&app).is_none() {
-                    return Err("场景预览已关闭。".into());
-                }
-                Ok(())
+        if let Some(prior) = prior
+            .as_ref()
+            .filter(|prior| prior.lifetime.current_viewer(&app).is_some())
+        {
+            let prior = prior.clone();
+            return on_scene_owner(&app, move |app| {
+                let state = app.state::<Project>();
+                let viewer = prior
+                    .lifetime
+                    .current_viewer(app)
+                    .ok_or("场景预览已关闭。")?;
+                reopen_presented_viewer(&state.scene_output, &prior, png, || {
+                    viewer.show().map_err(|_| "无法显示场景预览。")?;
+                    viewer.set_focus().map_err(|_| "无法激活场景预览。")?;
+                    if prior.lifetime.current_viewer(app).is_none() {
+                        return Err("场景预览已关闭。".into());
+                    }
+                    Ok(())
+                })
             });
         }
 
@@ -403,13 +427,13 @@ pub async fn open_scene_output(
             return Err(error);
         }
         position_output(&window, &viewer)?;
-        let registration = lifetime.current_viewer(&app);
-        let opened = publish_new_viewer(
-            &state.scene_output,
-            &lifetime,
-            png,
-            registration.as_ref().map(|window| window.label()),
-        );
+        let publishing = lifetime.clone();
+        let opened = on_scene_owner(&app, move |app| {
+            let state = app.state::<Project>();
+            publish_new_viewer(&state.scene_output, &publishing, png, |expected| {
+                expected.current_viewer(app).is_some()
+            })
+        });
         let epoch = match opened {
             Ok(epoch) => epoch,
             Err(error) => {
@@ -458,10 +482,13 @@ pub async fn update_scene_output(
                 .map_err(|_| "已有截图操作正在进行。")?;
             render(&state, &scene)?
         };
-        if current_session_viewer(&app, &state.scene_output, epoch)?.is_none() {
-            return Ok(false);
-        }
-        lock_output(&state.scene_output)?.update(epoch, png)
+        on_scene_owner(&app, move |app| {
+            let state = app.state::<Project>();
+            if current_session_viewer(app, &state.scene_output, epoch)?.is_none() {
+                return Ok(false);
+            }
+            lock_output(&state.scene_output)?.update(epoch, png)
+        })
     })
     .await
 }
@@ -506,23 +533,54 @@ mod tests {
         let output = Mutex::new(SceneOutput::default());
         let original = open(&output, 1);
         let missing = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
-        assert!(publish_new_viewer(&output, &missing, vec![2], None).is_err());
+        assert!(publish_new_viewer(&output, &missing, vec![2], |_| false).is_err());
         assert!(accepts(&output, original.epoch));
         missing.retire();
-        assert!(publish_new_viewer(&output, &missing, vec![3], Some(&missing.label)).is_err());
+        assert!(publish_new_viewer(&output, &missing, vec![3], |_| true).is_err());
         assert_eq!(
             output.lock().unwrap().frame(0).unwrap(),
             vec![1, 0, 0, 0, 1]
         );
 
         let replacement = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
-        let epoch =
-            publish_new_viewer(&output, &replacement, vec![4], Some(&replacement.label)).unwrap();
+        let epoch = publish_new_viewer(&output, &replacement, vec![4], |expected| {
+            expected.matches_label(&replacement.label)
+        })
+        .unwrap();
         let mut state = output.lock().unwrap();
         original.lifetime.retire();
         state.clear(&original.lifetime);
         assert!(state.accepts(epoch));
         assert_eq!(state.frame(0).unwrap(), vec![2, 0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn queued_publication_rechecks_a_registration_that_disappeared_before_dispatch() {
+        use std::cell::Cell;
+
+        let output = Mutex::new(SceneOutput::default());
+        let lifetime = Arc::new(ViewerLifetime::new(next_scene_label().unwrap()));
+        let active = Cell::new(Some(lifetime.label.as_str()));
+        let publish_on_owner = || {
+            publish_new_viewer(&output, &lifetime, vec![1], |expected| {
+                assert!(
+                    output.try_lock().is_ok(),
+                    "lookup must not hold output lock"
+                );
+                active
+                    .get()
+                    .is_some_and(|label| expected.matches_label(label))
+            })
+        };
+        assert_eq!(active.get(), Some(lifetime.label.as_str()));
+        // The original was seen when publication was queued. At its actual
+        // boundary the platform has already removed it, before cleanup.
+        active.set(None);
+        assert!(publish_on_owner().is_err());
+        let state = output.lock().unwrap();
+        assert_eq!(state.revision, 0);
+        assert!(state.session.is_none());
+        assert!(state.png.is_none());
     }
 
     #[test]
@@ -538,10 +596,14 @@ mod tests {
         let former_registration = (original.lifetime.label.as_str(), recycled_hwnd);
         assert_eq!(registration.1, former_registration.1);
         assert!(
-            publish_new_viewer(&output, &original.lifetime, vec![2], Some(registration.0)).is_err()
+            publish_new_viewer(&output, &original.lifetime, vec![2], |expected| expected
+                .matches_label(registration.0))
+            .is_err()
         );
-        let epoch =
-            publish_new_viewer(&output, &replacement, vec![3], Some(registration.0)).unwrap();
+        let epoch = publish_new_viewer(&output, &replacement, vec![3], |expected| {
+            expected.matches_label(registration.0)
+        })
+        .unwrap();
         let mut state = output.lock().unwrap();
         assert!(!state.update(original.epoch, vec![4]).unwrap());
         original.lifetime.retire();
