@@ -714,7 +714,7 @@ impl ReportQueue {
             if let Some(prepared) = self.read_event(job_id, ReportState::Prepared)?
                 && let Some(candidate) = prepared.publication_candidate
                 && let Ok(Some(held)) =
-                    storage::report_target::surviving_candidate(&target, &candidate)
+                    storage::report_target::verified_candidate(&target, &candidate)
             {
                 held.discard();
             }
@@ -829,18 +829,10 @@ impl ReportQueue {
         let job = &status.job;
         let selected = selected_target(job, selection, false)?;
         let binding = job.binding.as_ref().ok_or_else(legacy_hold)?;
-        if job.mode == ReportMode::Create
-            && let Some(prepared) = self.read_event(job_id, ReportState::Prepared)?
-            && let Some(candidate) = prepared.publication_candidate
-        {
-            let held = storage::report_target::surviving_candidate(&selected, &candidate)?.ok_or(
-                ProjectError::Conflict(
-                    "the original Word create candidate cannot prove a no-write outcome",
-                ),
-            )?;
-            self.event(job, ReportState::NoWrite, None, true)?;
-            held.discard();
-            return self.read_status(job_id);
+        if job.mode == ReportMode::Create {
+            return Err(ProjectError::Conflict(
+                "interrupted Word creation requires saved-result readback or manual review; preserve the prepared candidate",
+            ));
         }
         let proof = self.publication_proof(job_id)?;
         if let Some(proof) = &proof
@@ -864,14 +856,7 @@ impl ReportQueue {
                     return Err(legacy_hold());
                 }
             }
-            (None, Some(_)) => {
-                if selected.exists()? {
-                    return Err(ProjectError::Conflict(
-                        "Word creation target contains an existing file",
-                    ));
-                }
-            }
-            (None, None) => return Err(legacy_hold()),
+            (None, _) => return Err(legacy_hold()),
         }
         self.event(job, ReportState::RolledBack, None, false)?;
         self.read_status(job_id)
@@ -1091,6 +1076,11 @@ impl ReportQueue {
         let archived = self.read_event(id, ReportState::Archived)?.is_some();
         let rolled_back = self.read_event(id, ReportState::RolledBack)?.is_some();
         let no_write = self.read_event(id, ReportState::NoWrite)?;
+        // Older candidates could write a recovered NoWrite after checking the
+        // stage's current identity. Keep that record as evidence, without
+        // using it as proof that publication did not happen.
+        let previous_unproven_recovery = no_write.as_ref().is_some_and(|event| event.recovered);
+        let confirmed_no_write = no_write.as_ref().filter(|event| !event.recovered);
         if no_write.is_some() && job.mode != ReportMode::Create {
             return Err(ProjectError::Integrity(
                 "Word no-write collision event is inconsistent",
@@ -1110,9 +1100,9 @@ impl ReportQueue {
                 "Word no-write event has no publication intent",
             ))?;
             if intent.publication_proof.is_none()
-                || committed.is_some()
                 || uncertain.is_some() != event.recovered
                 || event.recovered && intent.publication_candidate.is_none()
+                || !event.recovered && committed.is_some()
                 || cancelled
                 || rolled_back
             {
@@ -1135,7 +1125,9 @@ impl ReportQueue {
         let (state, commit) = match (prepared, committed, uncertain, cancelled) {
             (None, None, None, false) => (ReportState::Queued, None),
             (None, None, None, true) => (ReportState::Cancelled, None),
-            (Some(_), None, _, false) if no_write.is_some() => (ReportState::NoWrite, None),
+            (Some(_), None, _, false) if confirmed_no_write.is_some() => {
+                (ReportState::NoWrite, None)
+            }
             (Some(_), None, None, false) => (ReportState::Prepared, None),
             (Some(_), Some(event), None, false) if !event.recovered => {
                 (ReportState::Committed, event.commit)
@@ -1160,6 +1152,7 @@ impl ReportQueue {
         } else {
             state
         };
+        let archived = archived && !(previous_unproven_recovery && state == ReportState::Uncertain);
         if archived
             && !matches!(
                 state,

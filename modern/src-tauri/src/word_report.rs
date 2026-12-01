@@ -468,8 +468,8 @@ pub async fn report_restore(
     background(move || {
         let queue = queue(&app)?;
         let status = queue.status(&id).map_err(|error| error.to_string())?;
-        if status.state != ReportState::Uncertain {
-            return Err("只有待核对的报告可以恢复原件。".into());
+        if status.state != ReportState::Uncertain || status.job.mode != ReportMode::Append {
+            return Err("只有待核对的追加报告可以恢复原件。".into());
         }
         let Some(chosen) = choose(
             &window,
@@ -483,7 +483,7 @@ pub async fn report_restore(
             &window,
             "确认核验 Word 报告",
             format!(
-                "目标：{}。应用会核验未发布的创建候选，或在目标名空缺时恢复已核验的原件。",
+                "目标：{}。应用会核验已在原处的原件，或在目标名空缺时恢复已核验的原件。",
                 file_label(&chosen)
             ),
         ) {

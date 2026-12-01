@@ -276,9 +276,9 @@ impl RecoveredCandidate {
     }
 }
 
-/// The no-replace rename would have removed this candidate's original name.
-/// Return the verified single-link object, kept exclusive through journalling.
-pub(crate) fn surviving_candidate(
+/// Check the current identity of a stage for cleanup after a confirmed outcome.
+/// Its present name is not evidence about an earlier rename.
+pub(crate) fn verified_candidate(
     selected: &Destination,
     proof: &ReportCandidateProof,
 ) -> Result<Option<RecoveredCandidate>, ProjectError> {

@@ -1106,7 +1106,7 @@ fn executing_historical_daily_append_rechecks_current_head_before_preflight() {
 
 #[cfg(windows)]
 #[test]
-fn crash_before_no_write_uses_only_the_same_flushed_candidate() {
+fn interruption_after_collision_preserves_candidate_and_competitor() {
     let fixture = tempfile::tempdir().unwrap();
     let workspace = Workspace::open(fixture.path()).unwrap();
     let asset = workspace
@@ -1154,18 +1154,125 @@ fn crash_before_no_write_uses_only_the_same_flushed_candidate() {
     fs::rename(&candidate, &substitute).unwrap();
     fs::rename(&genuine, &candidate).unwrap();
 
-    assert_eq!(
-        queue.restore_original(&job.id, &target).unwrap().state,
-        ReportState::NoWrite
-    );
-    assert!(!candidate.exists());
+    assert!(queue.restore_original(&job.id, &target).is_err());
+    assert_eq!(fs::read(&candidate).unwrap(), exact_bytes);
     assert_eq!(fs::read(&substitute).unwrap(), exact_bytes);
     assert_eq!(fs::read(&target).unwrap(), b"independent winning document");
     let queue = Workspace::open(fixture.path())
         .unwrap()
         .report_queue()
         .unwrap();
-    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::NoWrite);
-    queue.archive(&job.id).unwrap();
-    assert!(queue.status(&job.id).unwrap().archived);
+    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::Uncertain);
+    assert!(queue.archive(&job.id).is_err());
+}
+
+#[cfg(windows)]
+struct InterruptedCreateAfterSuccessfulRename;
+
+#[cfg(windows)]
+impl WordAdapter for InterruptedCreateAfterSuccessfulRename {
+    fn defers_publication(&self) -> bool {
+        true
+    }
+
+    fn preflight(&mut self, _: &ReportJob) -> Result<(), WordPreflightFailure> {
+        Ok(())
+    }
+
+    fn save_and_verify(
+        &mut self,
+        prepared: PreparedReport<'_>,
+    ) -> Result<WordCommit, WordMutationFailure> {
+        use aitsnap_project_core::word::ReportPublicationOutcome;
+        let output = b"the originally published synthetic document";
+        let publication = prepared
+            .job
+            .reserve_destination()
+            .unwrap()
+            .prepare_publication(output)
+            .unwrap();
+        let proof = publication.candidate_proof().unwrap();
+        prepared
+            .record_create_candidate(&sha256(output), proof)
+            .unwrap();
+        assert_eq!(
+            publication.publish_journaled().unwrap(),
+            ReportPublicationOutcome::Published
+        );
+        panic!("synthetic crash after successful rename before durable commit");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn renamed_back_output_never_yields_a_no_write_or_discard() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(fixture.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[1, 3, 5, 255], "synthetic")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = fixture.path().join("report.docx");
+    let job = queue
+        .enqueue(&asset.id, &target, ReportMode::Create, "")
+        .unwrap();
+    assert!(
+        catch_unwind(AssertUnwindSafe(|| {
+            queue.execute_selected(
+                &job.id,
+                &target,
+                &mut InterruptedCreateAfterSuccessfulRename,
+            )
+        }))
+        .is_err()
+    );
+    let journal = fixture.path().join("report-queue");
+    let prepared: serde_json::Value = serde_json::from_slice(
+        &fs::read(journal.join(format!("{}.prepared.json", job.id))).unwrap(),
+    )
+    .unwrap();
+    let candidate = fixture
+        .path()
+        .join(prepared["publicationCandidate"]["name"].as_str().unwrap());
+    assert!(!candidate.exists());
+    fs::rename(&target, &candidate).unwrap();
+    fs::write(&target, b"another owned synthetic document").unwrap();
+
+    let reopened = Workspace::open(fixture.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    assert_eq!(
+        reopened.status(&job.id).unwrap().state,
+        ReportState::Uncertain
+    );
+    assert!(reopened.restore_original(&job.id, &target).is_err());
+    let no_write = journal.join(format!("{}.no-write.json", job.id));
+    assert!(!no_write.exists());
+    assert_eq!(
+        fs::read(&candidate).unwrap(),
+        b"the originally published synthetic document"
+    );
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"another owned synthetic document"
+    );
+
+    // Historical previews with an inferred NoWrite must not unblock or hide the job.
+    for (filename, state, recovered) in [
+        (no_write, "NO_WRITE", true),
+        (
+            journal.join(format!("{}.archived.json", job.id)),
+            "ARCHIVED",
+            false,
+        ),
+    ] {
+        fs::write(filename, serde_json::to_vec(&serde_json::json!({
+            "jobId":job.id, "marker":job.marker(), "state":state, "commit":null, "recovered":recovered,
+        })).unwrap()).unwrap();
+    }
+    let status = reopened.status(&job.id).unwrap();
+    assert_eq!(status.state, ReportState::Uncertain);
+    assert!(!status.archived);
+    assert!(candidate.exists());
 }

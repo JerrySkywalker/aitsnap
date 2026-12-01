@@ -139,8 +139,8 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
             <button type="button" disabled={busy} onClick={()=>execute(report)}>
               {report.state==='QUEUED'?'执行报告':'只读核对'}
             </button>}
-          {report.state==='UNCERTAIN'&&<button type="button" disabled={busy}
-            onClick={()=>restore(report)}>{report.mode==='create'?'核验创建结果':'核验并恢复原件'}</button>}
+          {report.state==='UNCERTAIN'&&report.mode==='append'&&<button type="button" disabled={busy}
+            onClick={()=>restore(report)}>核验并恢复原件</button>}
           {report.state==='QUEUED'&&<button type="button" disabled={busy}
             onClick={()=>disposition(report,false)}>取消排队</button>}
           {!report.archived&&(report.state==='COMMITTED'||report.state==='CANCELLED'||report.state==='ROLLED_BACK'||report.state==='NO_WRITE')&&
