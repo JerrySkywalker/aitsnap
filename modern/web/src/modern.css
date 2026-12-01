@@ -87,6 +87,16 @@ button:focus-visible,input:focus-visible,select:focus-visible { outline:2px soli
 @media(max-width:860px) {
   .top-identity span { display:none; }
 }
+@media(max-width:720px) {
+  .top-identity { gap:6px; padding-inline:8px; }
+  .top-identity img { width:20px; height:20px; }
+  .top-identity strong { font-size:14px; }
+  .top-navigation { gap:1px; }
+  .top-navigation a { padding-inline:4px; }
+  .top-actions { gap:4px; }
+  .top-refresh { padding-inline:5px; }
+  .top-window-buttons button { width:36px; }
+}
 main { display:grid; grid-template-columns:minmax(270px,.85fr) minmax(330px,1.4fr); min-height:calc(100vh - 80px); }
 .pane { display:flex; flex-direction:column; gap:12px; padding:20px; min-width:0; }
 .scene { border-left:1px solid #3e536b; background:#15202e; }
