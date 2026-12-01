@@ -49,6 +49,7 @@ dependencies = [
 name = "aitsnap-project-core"
 version = "0.1.0"
 dependencies = [
+ "aitsnap-capture-core",
  "image",
  "png",
  "serde",

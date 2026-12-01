@@ -15,6 +15,7 @@ path = "src/bin/aitsnap-legacy-import.rs"
 required-features = ["legacy-import"]
 
 [dependencies]
+aitsnap-capture-core = { path = "../capture-core" }
 image-codec = { package = "image", version = "=0.25.8", default-features = false, features = ["bmp", "jpeg", "png"], optional = true }
 png = "=0.18.1"
 serde = { version = "=1.0.229", features = ["derive"] }
