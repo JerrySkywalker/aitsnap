@@ -10,7 +10,7 @@ ShowUninstDetails show
 
 Page directory
 Page instfiles
-UninstPage confirm
+UninstPage uninstConfirm
 UninstPage instfiles
 
 Section "Application"
