@@ -6,6 +6,7 @@ import './modern.css';
 import { WordReportPane } from './WordReportPane';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
+import { CaptureControls, type ControlSelection } from './CaptureControls';
 import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
 import {
   defaultLayerOptions, fitLayer, groupSelection, isLayerLocked, placeSelection,
@@ -131,6 +132,7 @@ function App() {
   const [status,setStatus]=useState('读取本机显示器和工作区…');
   const [busy,setBusy]=useState(false);
   const [regionEpoch,setRegionEpoch]=useState(0);
+  const [controlSelection,setControlSelection]=useState<ControlSelection|null>(null);
   const [outputOpen, setOutputOpen] = useState(false);
   const publishedScene = useRef<Scene | null>(null);
   const publishInFlight = useRef(false);
@@ -256,15 +258,10 @@ function App() {
           onClick={capture}>截取所选区域</button>
         <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
-        <p className="hint">{options.globalShortcutActive?'Ctrl+Shift+F8 打开工作台':'全局热键当前不可用'}</p>
-        {!options.globalShortcutActive&&<button type="button" disabled={busy} onClick={()=>void run(async()=>{
-          const active=await invoke<boolean>('retry_global_shortcut');
-          setOptions(current=>({...current,globalShortcutActive:active}));
-          setStatus(active?'已恢复全局热键。':'未能注册全局热键。释放 Ctrl+Shift+F8 后可以重试。');
-        })}>重试全局热键</button>}
+        <CaptureControls disabled={busy} onSelection={setControlSelection}/>
         <LiveCapturePreview rect={region} epoch={regionEpoch} disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch}/>
         <CaptureBatchPane rect={region} selectionEpoch={regionEpoch} layoutEpoch={options.layoutEpoch}
-          context={context} disabled={busy} onAssetsSaved={()=>refresh(false)}/>
+          context={context} disabled={busy} controlSelection={controlSelection} onAssetsSaved={()=>refresh(false)}/>
         <h2>原图</h2>
         <button type="button" disabled={busy || !asset} onClick={() => void run(async () => {
           if (!asset) return;
