@@ -36,6 +36,28 @@ fn pattern(x: i32, y: i32) -> [u8; 4] {
     [x.rem_euclid(255) as u8, y.rem_euclid(255) as u8, 23, 255]
 }
 
+fn capture_test_batch(
+    selections: &[Rect],
+    expected: &[Display],
+    require: impl Fn() -> Result<(), CaptureError>,
+    read: impl Fn() -> Result<Vec<Display>, CaptureError>,
+    mut transfer: impl FnMut(&Acquisition) -> Result<RgbaFrame, CaptureError>,
+) -> Result<Vec<RgbaFrame>, CaptureError> {
+    capture_batch_with(
+        selections,
+        expected,
+        require,
+        || {
+            read().map(|layout| {
+                let sources = (0..layout.len()).collect();
+                (layout, sources)
+            })
+        },
+        |_| Ok(()),
+        |(), area| transfer(area),
+    )
+}
+
 fn acquire_pattern(area: &Acquisition) -> Result<RgbaFrame, CaptureError> {
     let rgba = pixels(area.bounds, |x, y| {
         let pixel = rect(x, y, 1, 1).edges().unwrap();
@@ -62,7 +84,7 @@ fn returns_exact_crops_in_selection_order_with_one_transfer_per_contributing_dis
     let crossing = rect(-2, -1, 4, 2);
     let selections = [rect(3, -5, 3, 1), rect(-8, -5, 3, 2), crossing, crossing];
     let mut acquired = Vec::new();
-    let frames = capture_batch_with(
+    let frames = capture_test_batch(
         &selections,
         &observed,
         || Ok(()),
@@ -105,7 +127,7 @@ fn preserves_deterministic_overlap_priority() {
         display("last", rect(0, 0, 5, 1)),
     ];
     let calls = Cell::new(0);
-    let frame = capture_batch_with(
+    let frame = capture_test_batch(
         &[rect(-1, 0, 5, 1)],
         &observed,
         || Ok(()),
@@ -133,7 +155,7 @@ fn validates_the_entire_request_before_acquisition() {
         display("left", rect(-4, 0, 3, 2)),
         display("right", rect(0, 0, 3, 2)),
     ];
-    let result = capture_batch_with(
+    let result = capture_test_batch(
         &[rect(-4, 0, 2, 2), rect(-2, 0, 4, 2)],
         &observed,
         || Ok(()),
@@ -157,7 +179,7 @@ fn splits_an_oversized_sparse_transfer_without_expanding_authority() {
     let observed = [display("wide", rect(-20_000_000, 0, 40_000_001, 1))];
     let selections = [rect(-20_000_000, 0, 1, 1), rect(20_000_000, 0, 1, 1)];
     let mut acquired = Vec::new();
-    let frames = capture_batch_with(
+    let frames = capture_test_batch(
         &selections,
         &observed,
         || Ok(()),
@@ -180,7 +202,7 @@ fn rejects_stale_topology_without_acquisition() {
     let rect = rect(0, 0, 1, 1);
     let presented = [display("monitor", rect)];
     let changed = [display("new", rect)];
-    let result = capture_batch_with(
+    let result = capture_test_batch(
         &[rect],
         &presented,
         || Ok(()),
@@ -196,7 +218,7 @@ fn discards_the_batch_when_the_session_or_display_changes_after_acquisition() {
     let presented = [display("monitor", rect)];
     for lock_session in [true, false] {
         let copied = Cell::new(false);
-        let result = capture_batch_with(
+        let result = capture_test_batch(
             &[rect, rect],
             &presented,
             || {
@@ -226,4 +248,25 @@ fn discards_the_batch_when_the_session_or_display_changes_after_acquisition() {
         };
         assert!(matches!(result, Err(error) if error == expected));
     }
+}
+
+#[test]
+fn checks_frozen_device_identity_even_when_visible_geometry_matches() {
+    let area = rect(0, 0, 1, 1);
+    let layout = [display("unchanged-preexisting-name", area)];
+    let transferred = Cell::new(false);
+    let result = capture_batch_with(
+        &[area],
+        &layout,
+        || Ok(()),
+        || Ok((layout.to_vec(), vec![if transferred.get() { 2 } else { 1 }])),
+        |source| Ok(*source),
+        |source, acquired| {
+            assert_eq!(*source, 1);
+            transferred.set(true);
+            acquire_pattern(acquired)
+        },
+    );
+    assert!(transferred.get());
+    assert!(matches!(result, Err(CaptureError::DisplayLayoutChanged)));
 }

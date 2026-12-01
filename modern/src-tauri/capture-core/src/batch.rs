@@ -15,18 +15,22 @@ pub(super) struct Acquisition {
     pub(super) crops: Vec<Crop>,
 }
 
-pub(super) fn capture_batch_with(
+pub(super) fn capture_batch_with<Source: PartialEq, Device>(
     rects: &[Rect],
     expected: &[Display],
     require_interactive: impl Fn() -> Result<(), CaptureError>,
-    read_displays: impl Fn() -> Result<Vec<Display>, CaptureError>,
-    mut acquire: impl FnMut(&Acquisition) -> Result<RgbaFrame, CaptureError>,
+    read_snapshot: impl Fn() -> Result<(Vec<Display>, Vec<Source>), CaptureError>,
+    mut open: impl FnMut(&Source) -> Result<Device, CaptureError>,
+    mut acquire: impl FnMut(&Device, &Acquisition) -> Result<RgbaFrame, CaptureError>,
 ) -> Result<Vec<RgbaFrame>, CaptureError> {
     guarded_capture(
         Some(expected),
         &require_interactive,
-        read_displays,
-        |observed| {
+        read_snapshot,
+        |observed, sources| {
+            if observed.len() != sources.len() {
+                return Err(CaptureError::DisplayLayoutChanged);
+            }
             // Validate the entire request before allocating images or acquiring pixels.
             for &rect in rects {
                 verify_coverage(rect, observed)?;
@@ -44,10 +48,15 @@ pub(super) fn capture_batch_with(
 
             // If display bounds overlap, the last display in the checked snapshot
             // wins for the shared pixels, as in the legacy batch crop path.
-            for display in observed {
-                for area in monitor_acquisitions(rects, display.bounds)? {
+            for (display, source) in observed.iter().zip(sources) {
+                let areas = monitor_acquisitions(rects, display.bounds)?;
+                if areas.is_empty() {
+                    continue;
+                }
+                let device = open(source)?;
+                for area in areas {
                     require_interactive()?;
-                    let captured = acquire(&area)?;
+                    let captured = acquire(&device, &area)?;
                     if captured.rect() != area.bounds {
                         return Err(CaptureError::PixelLengthMismatch);
                     }

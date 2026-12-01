@@ -235,7 +235,34 @@ fn monitor_dpi(monitor: HMONITOR, bounds: Rect) -> Option<u32> {
     (dpi > 0).then_some(dpi)
 }
 
-fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
+mod monitor_source;
+use monitor_source::{DisplaySource, MonitorDc, MonitorIdentity};
+
+fn get_monitor_info(monitor: HMONITOR) -> Result<MONITORINFOEXW, CaptureError> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } == 0 {
+        return Err(win32_error("GetMonitorInfoW"));
+    }
+    Ok(info)
+}
+
+fn checked_rect(bounds: RECT) -> Result<Rect, CaptureError> {
+    let width = u32::try_from(i64::from(bounds.right) - i64::from(bounds.left))
+        .map_err(|_| CaptureError::InvalidRect)?;
+    let height = u32::try_from(i64::from(bounds.bottom) - i64::from(bounds.top))
+        .map_err(|_| CaptureError::InvalidRect)?;
+    let bounds = Rect {
+        x: bounds.left,
+        y: bounds.top,
+        width,
+        height,
+    };
+    bounds.check_geometry()?;
+    Ok(bounds)
+}
+
+fn enumerate_bound_displays() -> Result<Vec<(Display, MonitorIdentity)>, CaptureError> {
     let mut handles = MonitorHandles::default();
     let ok = unsafe {
         EnumDisplayMonitors(
@@ -255,11 +282,7 @@ fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
     let mirror_devices = mirrored_devices();
     let mut result = Vec::with_capacity(handles.monitors.len());
     for monitor in handles.monitors {
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } == 0 {
-            return Err(win32_error("GetMonitorInfoW"));
-        }
+        let info = get_monitor_info(monitor)?;
         let device = &info.szDevice[..name_length(&info.szDevice)];
         if mirror_devices
             .iter()
@@ -268,33 +291,36 @@ fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
             continue;
         }
 
-        let bounds = info.monitorInfo.rcMonitor;
-        let width = u32::try_from(i64::from(bounds.right) - i64::from(bounds.left))
-            .map_err(|_| CaptureError::InvalidRect)?;
-        let height = u32::try_from(i64::from(bounds.bottom) - i64::from(bounds.top))
-            .map_err(|_| CaptureError::InvalidRect)?;
-        let bounds = Rect {
-            x: bounds.left,
-            y: bounds.top,
-            width,
-            height,
-        };
-        bounds.check_geometry()?;
-
+        let bounds = checked_rect(info.monitorInfo.rcMonitor)?;
         let dpi = monitor_dpi(monitor, bounds);
-        result.push(Display {
+        let view = Display {
             id: String::from_utf16_lossy(device),
             bounds,
             dpi_x: dpi,
             dpi_y: dpi,
             primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-        });
+        };
+        result.push((
+            view,
+            MonitorIdentity {
+                handle: monitor,
+                name: info.szDevice,
+                bounds,
+            },
+        ));
     }
     if result.is_empty() {
         return Err(CaptureError::NoDisplays);
     }
-    result.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    result.sort_unstable_by(|a, b| a.0.id.cmp(&b.0.id));
     Ok(result)
+}
+
+fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
+    Ok(enumerate_bound_displays()?
+        .into_iter()
+        .map(|(display, _)| display)
+        .collect())
 }
 
 pub(super) fn displays() -> Result<Vec<Display>, CaptureError> {
@@ -476,6 +502,7 @@ impl Drop for Region {
     }
 }
 
+#[cfg(test)]
 fn copy_clipped_from_dc(
     source: HDC,
     source_x: i32,
@@ -485,6 +512,16 @@ fn copy_clipped_from_dc(
     mode: ROP_CODE,
 ) -> Result<RgbaFrame, CaptureError> {
     let target = Surface::new(source, bounds)?;
+    select_capture_union(&target, bounds, clips)?;
+    blit_to(&target, source, source_x, source_y, bounds, mode)?;
+    target.into_frame(bounds)
+}
+
+fn select_capture_union(
+    target: &Surface,
+    bounds: Rect,
+    clips: impl IntoIterator<Item = Rect>,
+) -> Result<(), CaptureError> {
     let union = Region::new(0, 0, 0, 0)?;
     for clip in clips {
         // Clip coordinates are local to the bounded destination DIB.
@@ -505,8 +542,7 @@ fn copy_clipped_from_dc(
     if unsafe { SelectClipRgn(target.dc.0, union.0) } <= NULLREGION {
         return Err(win32_error("SelectClipRgn"));
     }
-    blit_to(&target, source, source_x, source_y, bounds, mode)?;
-    target.into_frame(bounds)
+    Ok(())
 }
 
 pub(super) fn capture(rect: Rect, expected: Option<&[Display]>) -> Result<RgbaFrame, CaptureError> {
@@ -532,18 +568,9 @@ pub(super) fn capture_batch(
         rects,
         expected,
         require_interactive_desktop,
-        enumerate_displays,
-        |area| {
-            let screen = ScreenDc::open()?;
-            copy_clipped_from_dc(
-                screen.0,
-                area.bounds.x,
-                area.bounds.y,
-                area.bounds,
-                area.crops.iter().map(|crop| crop.rect),
-                SRCCOPY | CAPTUREBLT,
-            )
-        },
+        || DisplaySource::snapshot(enumerate_bound_displays()?),
+        MonitorDc::open,
+        |device, area| device.copy(area.bounds, area.crops.iter().map(|crop| crop.rect)),
     )
 }
 
