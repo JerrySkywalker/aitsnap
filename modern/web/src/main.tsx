@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
 import { WorkbenchTitlebar } from './WorkbenchTitlebar';
+import { settleScenePublication, type SceneOutputEpoch, type ScenePublication } from './sceneOutputPublication';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
@@ -134,8 +135,8 @@ function App() {
   const [busy,setBusy]=useState(false);
   const [regionEpoch,setRegionEpoch]=useState(0);
   const [controlSelection,setControlSelection]=useState<ControlSelection|null>(null);
-  const [outputSession, setOutputSession] = useState<{generation: number} | null>(null);
-  const activeOutput = useRef<{session: {generation: number}; published: Scene} | null>(null);
+  const [outputSession, setOutputSession] = useState<SceneOutputEpoch | null>(null);
+  const activeOutput = useRef<ScenePublication<Scene> | null>(null);
   const publishInFlight = useRef(false);
 
   useEffect(() => {
@@ -154,12 +155,13 @@ function App() {
       publishInFlight.current = true;
       try {
         const stillOpen = await invoke<boolean>('update_scene_output', {
-          generation: output.session.generation, scene,
+          epoch: output.session.epoch, scene,
         });
-        if (!current()) return;
-        if (stillOpen) output.published = scene;
-        else {
-          activeOutput.current = null;
+        if (!live) return;
+        const settled = settleScenePublication(activeOutput.current, output, scene, stillOpen);
+        if (settled === activeOutput.current) return;
+        activeOutput.current = settled;
+        if (settled === null) {
           setOutputSession(session => session === output.session ? null : session);
         }
       } catch (error) {
@@ -374,8 +376,8 @@ function App() {
         <div className="actions">
           <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>
           <button type="button" disabled={busy || !layers.length} onClick={() => void run(async () => {
-            const generation = await invoke<number>('open_scene_output', {scene});
-            const session = {generation};
+            const epoch = await invoke<number>('open_scene_output', {scene});
+            const session = {epoch};
             activeOutput.current = {session, published: scene};
             setOutputSession(session);
             setStatus('已打开独立场景预览。');
