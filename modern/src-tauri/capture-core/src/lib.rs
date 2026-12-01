@@ -216,7 +216,8 @@ pub fn capture_rect_checked(
 /// contributing display is read through a union clip, using additional bounded
 /// transfers if a sparse footprint cannot fit one surface. The combined output
 /// is limited to [MAX_PIXELS] pixels across at most [MAX_BATCH_REGIONS] regions.
-/// The host obtains user confirmation before calling. Pass the unmodified
+/// Transfers are device-local and can occur at different instants. The host
+/// obtains user confirmation before calling. Pass the unmodified
 /// [displays] snapshot. No frames are returned on failure.
 pub fn capture_rects_checked(
     rects: &[Rect],
@@ -357,27 +358,34 @@ fn capture_with(
     read_displays: impl Fn() -> Result<Vec<Display>, CaptureError>,
     acquire: impl FnOnce(Rect) -> Result<RgbaFrame, CaptureError>,
 ) -> Result<RgbaFrame, CaptureError> {
-    guarded_capture(expected, require_interactive, read_displays, |observed| {
-        verify_coverage(rect, observed)?;
-        acquire(rect)
-    })
+    guarded_capture(
+        expected,
+        require_interactive,
+        || read_displays().map(|displays| (displays, ())),
+        |observed, ()| {
+            verify_coverage(rect, observed)?;
+            acquire(rect)
+        },
+    )
 }
 
 #[cfg(any(windows, test))]
-fn guarded_capture<T>(
+fn guarded_capture<T, Bindings: PartialEq>(
     expected: Option<&[Display]>,
     require_interactive: impl Fn() -> Result<(), CaptureError>,
-    read_displays: impl Fn() -> Result<Vec<Display>, CaptureError>,
-    capture: impl FnOnce(&[Display]) -> Result<T, CaptureError>,
+    read_snapshot: impl Fn() -> Result<(Vec<Display>, Bindings), CaptureError>,
+    capture: impl FnOnce(&[Display], &Bindings) -> Result<T, CaptureError>,
 ) -> Result<T, CaptureError> {
     require_interactive()?;
-    let observed = read_displays()?;
+    let (observed, bindings) = read_snapshot()?;
     if expected.is_some_and(|layout| layout != observed.as_slice()) {
         return Err(CaptureError::DisplayLayoutChanged);
     }
-    let result = capture(&observed)?;
+    let result = capture(&observed, &bindings)?;
     require_interactive()?;
-    if read_displays()? != observed {
+    let (final_displays, final_bindings) = read_snapshot()?;
+    require_interactive()?;
+    if final_displays != observed || final_bindings != bindings {
         return Err(CaptureError::DisplayLayoutChanged);
     }
     Ok(result)
@@ -586,6 +594,30 @@ mod tests {
         );
         assert!(matches!(result, Err(CaptureError::SessionNotUnlocked)));
         assert_eq!(checks.get(), 2);
+    }
+
+    #[test]
+    fn fails_if_final_enumeration_finishes_after_the_session_locks() {
+        let reads = std::cell::Cell::new(0);
+        let selection = rect(0, 0, 1, 1);
+        let result = capture_with(
+            selection,
+            None,
+            || {
+                if reads.get() == 2 {
+                    Err(CaptureError::SessionNotUnlocked)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                reads.set(reads.get() + 1);
+                Ok(vec![display("monitor", selection)])
+            },
+            |rect| RgbaFrame::from_rgba(rect, vec![255; 4]),
+        );
+        assert_eq!(reads.get(), 2);
+        assert!(matches!(result, Err(CaptureError::SessionNotUnlocked)));
     }
 
     #[test]
