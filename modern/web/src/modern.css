@@ -27,6 +27,8 @@ input { width:100%; min-width:0; }
 .rect-fields { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
 .primary { background:#2b608b; border-color:#70a6d4; color:#fff; font-weight:650; }
 .hint { color:#bfd2e7; }
+.live-capture-preview { display:grid; gap:8px; }
+.live-capture-preview canvas { display:block; max-width:100%; height:auto; border:1px solid #455970; border-radius:6px; }
 .assets { display:grid; gap:6px; }
 .assets button { text-align:left; }
 .preview { display:grid; place-items:center; min-height:275px; max-height:50vh; background:#0b131e; border:1px solid #364b63; border-radius:6px; overflow:hidden; }

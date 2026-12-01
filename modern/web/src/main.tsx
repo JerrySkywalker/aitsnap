@@ -4,8 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
+import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 
-type Rect = { x:number; y:number; width:number; height:number };
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
 type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureId:string|null };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
@@ -194,6 +194,7 @@ function App() {
           setOptions(current=>({...current,globalShortcutActive:active}));
           setStatus(active?'已恢复全局热键。':'未能注册全局热键。释放 Ctrl+Shift+F8 后可以重试。');
         })}>重试全局热键</button>}
+        <LiveCapturePreview rect={region} epoch={regionEpoch} disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch}/>
         <h2>原图</h2>
         <div className="assets">{assets.length ? assets.map(entry=>
           <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>

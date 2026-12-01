@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod hotkey;
+mod preview;
 
 #[cfg(windows)]
 mod word_docx;
@@ -41,6 +42,7 @@ struct Project {
     capture: Mutex<()>,
     latest: Mutex<Option<LatestCapture>>,
     clipboard_copy: Mutex<()>,
+    preview: Mutex<preview::LivePreview>,
     hotkey: Mutex<Option<hotkey::Hotkey>>,
 }
 
@@ -385,6 +387,7 @@ fn main() {
                 capture: Mutex::new(()),
                 latest: Mutex::new(None),
                 clipboard_copy: Mutex::new(()),
+                preview: Mutex::new(preview::LivePreview::default()),
                 hotkey: Mutex::new(shortcut),
             });
             Ok(())
@@ -392,6 +395,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             capture_options,
             retry_global_shortcut,
+            preview::start_live_preview,
+            preview::read_live_preview,
+            preview::stop_live_preview,
             capture_selected,
             copy_latest_capture,
             asset_entries,

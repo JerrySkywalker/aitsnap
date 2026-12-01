@@ -4,6 +4,9 @@ description = "Commands available to the bundled application window."
 commands.allow = [
   "capture_options",
   "retry_global_shortcut",
+  "start_live_preview",
+  "read_live_preview",
+  "stop_live_preview",
   "capture_selected",
   "copy_latest_capture",
   "asset_entries",
