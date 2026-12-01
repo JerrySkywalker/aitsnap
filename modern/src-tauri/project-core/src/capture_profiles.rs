@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Immutable Modern capture profiles in signed physical desktop coordinates.
+
+use crate::{ProjectError, Workspace, is_id, new_id, storage, timestamp, validate_id};
+use aitsnap_capture_core::{Display, MAX_PIXELS, Rect};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, ffi::OsStr, io, path::Path};
+
+const DIRECTORY: &str = "capture-profiles";
+const RECORD_BYTES: u64 = 64 * 1024;
+const HISTORY_ENTRIES: usize = 2_000;
+const MAX_REGIONS: usize = 32;
+const MAX_DISPLAYS: usize = 32;
+const MAX_NAME_BYTES: usize = 256;
+const SCHEMA_VERSION: u8 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureRegion {
+    pub name: String,
+    pub enabled: bool,
+    pub rect: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureProfile {
+    pub regions: Vec<CaptureRegion>,
+    pub displays: Vec<Display>,
+}
+
+impl CaptureProfile {
+    /// Compare the full ordered calibration snapshot, including DPI and primary state.
+    /// A match alone does not authorize capture.
+    pub fn matches_displays(&self, current: &[Display]) -> bool {
+        self.displays.as_slice() == current
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureProfileRevision {
+    pub id: String,
+    pub name: String,
+    pub saved_at_unix_ms: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProfileRecord {
+    schema_version: u8,
+    revision: CaptureProfileRevision,
+    profile: CaptureProfile,
+}
+
+fn valid_name(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_NAME_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+#[derive(Clone, Copy)]
+struct Edges {
+    left: i64,
+    top: i64,
+    right: i64,
+    bottom: i64,
+}
+
+impl Edges {
+    fn checked(rect: Rect) -> Option<Self> {
+        let left = i64::from(rect.x);
+        let top = i64::from(rect.y);
+        let right = left + i64::from(rect.width);
+        let bottom = top + i64::from(rect.height);
+        let limit = i64::from(i32::MAX);
+        (left < right && top < bottom && right <= limit && bottom <= limit).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+}
+
+// Coverage must hold over the monitor union. A virtual bounding box can
+// include gaps between real monitors arranged at different offsets.
+fn covered(region: Edges, displays: &[Edges]) -> bool {
+    let mut y_edges = vec![region.top, region.bottom];
+    for display in displays {
+        let top = display.top.max(region.top);
+        let bottom = display.bottom.min(region.bottom);
+        if top < bottom {
+            y_edges.extend([top, bottom]);
+        }
+    }
+    y_edges.sort_unstable();
+    y_edges.dedup();
+
+    // Callers sort displays by their left edge. For each horizontal band,
+    // expand the covered prefix only across touching or overlapping displays.
+    y_edges.windows(2).all(|band| {
+        let mut right = region.left;
+        for display in displays {
+            if display.left > right {
+                break;
+            }
+            if display.top <= band[0] && display.bottom >= band[1] {
+                right = right.max(display.right);
+            }
+            if right >= region.right {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn validate(profile: &CaptureProfile) -> Result<(), ProjectError> {
+    if !(1..=MAX_DISPLAYS).contains(&profile.displays.len()) {
+        return Err(ProjectError::Invalid(
+            "capture profile display count is invalid",
+        ));
+    }
+    if !(1..=MAX_REGIONS).contains(&profile.regions.len()) {
+        return Err(ProjectError::Invalid(
+            "capture profile region count is invalid",
+        ));
+    }
+
+    let mut displays = Vec::with_capacity(profile.displays.len());
+    let mut display_ids = HashSet::new();
+    let mut has_primary = false;
+    for display in &profile.displays {
+        if !valid_name(&display.id) || !display_ids.insert(display.id.to_ascii_lowercase()) {
+            return Err(ProjectError::Invalid(
+                "capture profile display ID is invalid or duplicated",
+            ));
+        }
+        if display.dpi_x == Some(0) || display.dpi_y == Some(0) {
+            return Err(ProjectError::Invalid(
+                "capture profile display DPI must be positive when known",
+            ));
+        }
+        if display.primary && std::mem::replace(&mut has_primary, true) {
+            return Err(ProjectError::Invalid(
+                "capture profile has duplicate primary displays",
+            ));
+        }
+        let bounds = Edges::checked(display.bounds).ok_or(ProjectError::Invalid(
+            "capture profile contains invalid display bounds",
+        ))?;
+        displays.push(bounds);
+    }
+    displays.sort_unstable_by_key(|edges| edges.left);
+
+    let mut region_names = HashSet::new();
+    for region in &profile.regions {
+        if !valid_name(&region.name) || !region_names.insert(region.name.trim().to_lowercase()) {
+            return Err(ProjectError::Invalid(
+                "capture profile region name is invalid or duplicated",
+            ));
+        }
+        let geometry = Edges::checked(region.rect).ok_or(ProjectError::Invalid(
+            "capture profile contains an invalid physical rectangle",
+        ))?;
+        if u64::from(region.rect.width) * u64::from(region.rect.height) > MAX_PIXELS as u64 {
+            return Err(ProjectError::Invalid(
+                "capture profile region exceeds the capture pixel limit",
+            ));
+        }
+        if !covered(geometry, &displays) {
+            return Err(ProjectError::Invalid(
+                "capture profile region is outside its saved display layout",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_record(directory: &storage::Directory, id: &str) -> Result<ProfileRecord, ProjectError> {
+    let record: ProfileRecord = directory.read_json(format!("{id}.json"), RECORD_BYTES)?;
+    if record.schema_version != SCHEMA_VERSION
+        || record.revision.id != id
+        || !valid_name(&record.revision.name)
+    {
+        return Err(ProjectError::Integrity(
+            "capture profile revision identity is invalid",
+        ));
+    }
+    validate(&record.profile)
+        .map_err(|_| ProjectError::Integrity("saved capture profile contents are invalid"))?;
+    Ok(record)
+}
+
+impl Workspace {
+    /// Save a new immutable revision using the supplied physical coordinates and calibration.
+    pub fn save_capture_profile(
+        &self,
+        name: &str,
+        profile: CaptureProfile,
+    ) -> Result<CaptureProfileRevision, ProjectError> {
+        let name = name.trim();
+        if !valid_name(name) {
+            return Err(ProjectError::Invalid("capture profile name is invalid"));
+        }
+        validate(&profile)?;
+        let saved_at_unix_ms = timestamp()?;
+        let revision = CaptureProfileRevision {
+            id: new_id("capture-profile", saved_at_unix_ms),
+            name: name.to_owned(),
+            saved_at_unix_ms,
+        };
+        let record = ProfileRecord {
+            schema_version: SCHEMA_VERSION,
+            revision: revision.clone(),
+            profile,
+        };
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|_| ProjectError::Integrity("capture profile could not be encoded"))?;
+        if bytes.len() as u64 > RECORD_BYTES {
+            return Err(ProjectError::Invalid(
+                "capture profile record exceeds its size limit",
+            ));
+        }
+
+        let directory = self.root.child(OsStr::new(DIRECTORY), true)?;
+        let lease = directory.lock_file(OsStr::new("history.lock"))?;
+        lease
+            .try_lock()
+            .map_err(|_| ProjectError::Conflict("capture profile history is busy"))?;
+        if directory.names(HISTORY_ENTRIES)?.len() >= HISTORY_ENTRIES {
+            return Err(ProjectError::Invalid(
+                "capture profile history limit reached",
+            ));
+        }
+        directory.publish(OsStr::new(&format!("{}.json", revision.id)), &bytes)?;
+        Ok(revision)
+    }
+
+    /// List the saved revisions from newest to oldest without creating profile storage.
+    pub fn list_capture_profiles(&self) -> Result<Vec<CaptureProfileRevision>, ProjectError> {
+        let directory = match self.root.child(OsStr::new(DIRECTORY), false) {
+            Ok(directory) => directory,
+            Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut revisions = Vec::new();
+        for name in directory.names(HISTORY_ENTRIES)? {
+            let path = Path::new(&name);
+            if path.extension() == Some(OsStr::new("json"))
+                && let Some(id) = path.file_stem().and_then(OsStr::to_str)
+                && is_id(id)
+            {
+                revisions.push(read_record(&directory, id)?.revision);
+            }
+        }
+        revisions.sort_unstable_by(|left, right| {
+            right
+                .saved_at_unix_ms
+                .cmp(&left.saved_at_unix_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(revisions)
+    }
+
+    /// Load a saved snapshot for review. Reading never enumerates or activates displays.
+    pub fn load_capture_profile(&self, id: &str) -> Result<CaptureProfile, ProjectError> {
+        validate_id(id)?;
+        let directory = self.root.child(OsStr::new(DIRECTORY), false)?;
+        Ok(read_record(&directory, id)?.profile)
+    }
+}

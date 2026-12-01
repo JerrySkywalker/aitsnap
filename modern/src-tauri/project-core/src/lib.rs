@@ -2,6 +2,7 @@
 
 //! Bounded local capture storage and scene rendering for AITSnap Modern.
 
+mod capture_profiles;
 mod image;
 #[cfg(feature = "legacy-import")]
 pub mod legacy;
@@ -9,6 +10,7 @@ mod scenes;
 mod storage;
 pub mod word;
 
+pub use capture_profiles::{CaptureProfile, CaptureProfileRevision, CaptureRegion};
 pub use scenes::SceneRevision;
 
 use serde::{Deserialize, Serialize};
