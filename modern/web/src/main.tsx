@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { invoke } from '@tauri-apps/api/core';
+import './modern.css';
+
+type Rect = { x:number; y:number; width:number; height:number };
+type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
+type CaptureOptions = { displays:Display[]; globalShortcutActive:boolean; clipboardCaptureReady:boolean };
+type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
+type Layer = Rect & { assetId:string };
+type Scene = { width:number; height:number; layers:Layer[] };
+type ExportReceipt = { sha256:string; bytes:number; width:number; height:number };
+const initialRect: Rect = {x:0,y:0,width:1,height:1};
+const fields: Array<[keyof Rect,string]> = [['x','X'],['y','Y'],['width','宽度'],['height','高度']];
+const message = (error:unknown) => typeof error === 'string' ? error : '本机操作失败。';
+
+function NumericRect({value, change}: {value:Rect; change:(value:Rect)=>void}) {
+  return <div className="rect-fields">
+    {fields.map(([key,label]) => <label key={key}>{label}
+      <input type="number" step="1" required min={key === 'width' || key === 'height' ? 1 : undefined}
+        value={value[key]} onChange={event => change({...value,[key]:Math.trunc(event.target.valueAsNumber || 0)})}/>
+    </label>)}
+  </div>;
+}
+
+function Layout({items, chosen, onSelect}: {items:Display[]; chosen:Rect; onSelect:(rect:Rect)=>void}) {
+  const [anchor,setAnchor] = useState<{x:number;y:number}|null>(null);
+  if (!items.length) return null;
+  const left = Math.min(...items.map(item => item.bounds.x)), top = Math.min(...items.map(item => item.bounds.y));
+  const width = Math.max(...items.map(item => item.bounds.x + item.bounds.width)) - left;
+  const height = Math.max(...items.map(item => item.bounds.y + item.bounds.height)) - top;
+  if (!(width > 0 && height > 0)) return null;
+  const position = (rect:Rect) => ({
+    left:100*(rect.x-left)/width+'%', top:100*(rect.y-top)/height+'%',
+    width:100*rect.width/width+'%', height:100*rect.height/height+'%',
+  });
+  const inside = (target:HTMLDivElement, localX:number, localY:number) => {
+    const bounds = target.getBoundingClientRect();
+    return {
+      x:left+Math.round(Math.max(0,Math.min(1,(localX-bounds.left)/bounds.width))*width),
+      y:top+Math.round(Math.max(0,Math.min(1,(localY-bounds.top)/bounds.height))*height),
+    };
+  };
+  return <div className="layout-map" style={{aspectRatio:Math.max(1,Math.min(5,width/height))}}
+    aria-label="显示器物理像素示意，可拖出区域或在下方填写坐标"
+    onPointerDown={event => {
+      if (event.button !== 0) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      setAnchor(inside(event.currentTarget,event.clientX,event.clientY));
+    }}
+    onPointerCancel={() => setAnchor(null)}
+    onPointerUp={event => {
+      if (!anchor) return;
+      const end=inside(event.currentTarget,event.clientX,event.clientY);
+      setAnchor(null);
+      onSelect({x:Math.min(anchor.x,end.x),y:Math.min(anchor.y,end.y),
+        width:Math.max(1,Math.abs(end.x-anchor.x)),height:Math.max(1,Math.abs(end.y-anchor.y))});
+    }}>
+    {items.map((item,index) => <span className="display" key={item.id} style={position(item.bounds)} aria-hidden="true">{index+1}</span>)}
+    <span className="selection" style={position(chosen)} aria-hidden="true"/>
+  </div>;
+}
+
+function AssetThumbnail({asset}: {asset:Asset}) {
+  const [url,setUrl] = useState<string|null>(null);
+  useEffect(() => {
+    let live = true;
+    let objectUrl:string|undefined;
+    setUrl(null);
+    void invoke<ArrayBuffer>('thumbnail',{id:asset.id}).then(bytes => {
+      if (!live) return;
+      objectUrl = URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
+      setUrl(objectUrl);
+    }).catch(() => {});
+    return () => { live=false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [asset.id]);
+  return url ? <img src={url} alt={'原图预览 '+asset.width+' × '+asset.height}/> : <span>正在读取缩略图</span>;
+}
+
+function App() {
+  const [options,setOptions]=useState<CaptureOptions>({displays:[],globalShortcutActive:false,clipboardCaptureReady:false});
+  const [region,setRegion]=useState<Rect>(initialRect);
+  const [context,setContext]=useState('');
+  const [assets,setAssets]=useState<Asset[]>([]);
+  const [selected,setSelected]=useState('');
+  const [layers,setLayers]=useState<Layer[]>([]);
+  const [canvas,setCanvas]=useState({width:1280,height:720});
+  const [view,setView]=useState<string|null>(null);
+  const [status,setStatus]=useState('读取本机显示器和工作区…');
+  const [busy,setBusy]=useState(false);
+
+  const refresh=useCallback(async (resetRegion:boolean) => {
+    const [next, files] = await Promise.all([invoke<CaptureOptions>('capture_options'),invoke<Asset[]>('asset_entries')]);
+    setOptions(next);setAssets(files);
+    if (resetRegion) {
+      const monitor=next.displays.find(item=>item.primary) ?? next.displays[0];
+      if (monitor) setRegion({...monitor.bounds,width:Math.min(1280,monitor.bounds.width),height:Math.min(720,monitor.bounds.height)});
+    }
+  },[]);
+  useEffect(() => { void refresh(true).then(()=>setStatus('本机工作区已就绪。')).catch(error=>setStatus(message(error))); }, [refresh]);
+  useEffect(() => () => { if (view) URL.revokeObjectURL(view); }, [view]);
+
+  const asset = assets.find(item => item.id === selected) ?? assets[0];
+  const scene = useMemo<Scene>(()=>({...canvas,layers}),[canvas,layers]);
+  const run = async (operation:()=>Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try { await operation(); }
+    catch (error) { setStatus(message(error)); }
+    finally { setBusy(false); }
+  };
+  const capture = () => void run(async () => {
+    const result=await invoke<Asset|null>('capture_selected',{rect:region,context});
+    if (!result) {setStatus('已取消截图。');return;}
+    setSelected(result.id);
+    await refresh(false);
+    setStatus('原图已保存到本机工作区。');
+  });
+  const addLayer = () => {
+    if (!asset || layers.length >= 16) return;
+    const factor=Math.min(1,canvas.width/asset.width,canvas.height/asset.height);
+    setLayers([...layers,{assetId:asset.id,x:0,y:0,
+      width:Math.max(1,Math.round(asset.width*factor)),height:Math.max(1,Math.round(asset.height*factor))}]);
+  };
+  const render = () => void run(async () => {
+    const png=await invoke<ArrayBuffer>('render_preview',{scene});
+    setView(URL.createObjectURL(new Blob([png],{type:'image/png'})));
+    setStatus('预览已生成。');
+  });
+  const save = () => void run(async () => {
+    const output = await invoke<ExportReceipt|null>('export_png',{scene});
+    setStatus(output ? '已导出 PNG。'+output.width+' × '+output.height+'，'+output.bytes+' 字节。' : '已取消导出。');
+  });
+
+  return <>
+    <header className="top"><strong>AITSnap Modern</strong><span>本机截图与合成</span>
+      <button type="button" disabled={busy} onClick={()=>void run(async()=>{await refresh(true);setStatus('显示器已刷新。');})}>刷新显示器</button>
+    </header>
+    <main>
+      <section className="pane" aria-label="截图区域">
+        <h1>截图区域</h1>
+        <Layout items={options.displays} chosen={region} onSelect={setRegion}/>
+        <div className="monitors">{options.displays.map((display,index)=>
+          <button type="button" key={display.id} onClick={()=>setRegion(display.bounds)}>
+            {index+1} · {display.bounds.width} × {display.bounds.height}{display.primary?' · 主屏':''}
+          </button>)}</div>
+        <NumericRect value={region} change={setRegion}/>
+        <label>上下文（可选）<input maxLength={256} value={context} onChange={event=>setContext(event.target.value)}/></label>
+        <button type="button" className="primary" disabled={busy||!options.displays.length||region.width<1||region.height<1}
+          onClick={capture}>截取所选区域</button>
+        <button type="button" disabled={busy||!options.clipboardCaptureReady} onClick={()=>void run(async()=>{
+          await invoke('copy_latest_capture');setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
+        <p className="hint">{options.globalShortcutActive?'Ctrl+Shift+F8 打开工作台':'全局热键当前不可用'}</p>
+        <h2>原图</h2>
+        <div className="assets">{assets.length ? assets.map(entry=>
+          <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>
+            {entry.context||'截图'} · {entry.width} × {entry.height}
+          </button>) : <p>工作区还没有截图。</p>}</div>
+      </section>
+      <section className="pane scene" aria-label="合成">
+        <h2>场景合成</h2>
+        <div className="preview">
+          {view ? <img src={view} alt="场景合成预览"/> : asset ? <AssetThumbnail asset={asset}/> : <span>添加原图以创建场景。</span>}
+        </div>
+        <div className="canvas">
+          <label>画布宽度<input type="number" min={1} max={4096} value={canvas.width}
+            onChange={event=>setCanvas({...canvas,width:Math.trunc(event.target.valueAsNumber||0)})}/></label>
+          <label>画布高度<input type="number" min={1} max={4096} value={canvas.height}
+            onChange={event=>setCanvas({...canvas,height:Math.trunc(event.target.valueAsNumber||0)})}/></label>
+          <button type="button" disabled={busy||!asset||layers.length>=16||canvas.width<1||canvas.height<1}
+            onClick={addLayer}>加入所选原图</button>
+        </div>
+        <ol className="layers">{layers.map((layer,index)=><li key={index}>
+          <div><strong>图层 {index+1}</strong> <button type="button" onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button></div>
+          <NumericRect value={layer} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
+        </li>)}</ol>
+        <div className="actions">
+          <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>
+          <button type="button" className="primary" disabled={busy||!layers.length} onClick={save}>导出 PNG</button>
+        </div>
+      </section>
+    </main>
+    <footer role="status">{status}</footer>
+  </>;
+}
+
+const root=document.getElementById('app');
+if(root) createRoot(root).render(<App/>);

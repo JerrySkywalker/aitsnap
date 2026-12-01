@@ -1,0 +1,10 @@
+{
+  "identifier": "modern-window",
+  "description": "AITSnap Modern bundled local UI.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

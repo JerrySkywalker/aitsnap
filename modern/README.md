@@ -1,0 +1,24 @@
+# AITSnap Modern candidate
+
+AITSnap Modern is an independently buildable React and Tauri candidate for x64 Windows 10/11. It uses the public AITSnap license and Rust crates. The existing Qt application, Qt5 and Qt6 presets, installers, and `v0.10.1` stay in their original locations.
+
+## 本机试用
+
+1. 刷新显示器，从示意图拖出大致区域，或输入物理像素坐标。负坐标可用于位于主屏左侧或上方的显示器。
+2. 选定范围后，用原生对话框确认一次截图。工作台在获取像素时隐藏，保存成功后可查看原图缩略图。
+3. 选取原图添加到场景，调整图层位置及尺寸，按需生成预览或另存合成 PNG。原图和上下文保留在本地工作区。
+4. 已登记热键打开工作台。剪贴板操作需要从界面主动触发。程序在收到退出请求后释放本机资源。
+
+## Local use
+
+Refresh the monitor layout, choose a rectangle in physical pixels, and confirm just before capture. Select saved captures and add them to a compositing scene. Export to a new local PNG. The original files remain bound to their stored digests and the captured context.
+
+The tray opens the workbench or exits. Ctrl+Shift+F8 opens the workbench when registration succeeds. Clipboard data is written only from the explicit Copy action.
+
+## Build
+
+From this directory, run `npm --prefix web ci`, then `npm --prefix web run build`. With the Windows MSVC toolchain, run `cargo build --manifest-path src-tauri/Cargo.toml --release --locked`. Both dependency locks use the public registries and no private input packages. With both caches populated, add `--offline` to npm and Cargo. A console can specify an existing isolated directory using `aitsnap-modern.exe --workspace-dir <local-directory>`.
+
+Code and sample names come from this public repository and its own new implementation. Apache-2.0 applies to AITSnap source. React, Tauri and the locked transitive packages retain their respective licenses. [AITSnap License](../LICENSE)
+
+The candidate requires a supported Windows WebView2 runtime provisioned separately. Win7 SP1 x86/x64 continues with the Qt5 route. Windows Insiders evidence, stable Windows, physical DPI/monitor changes, Explorer restart, Word compatibility, installer tests and signature each have their own verification scope. [Microsoft WebView2 support](https://learn.microsoft.com/microsoft-edge/webview2/) · [Tauri Windows install options](https://v2.tauri.app/distribute/windows-installer/)

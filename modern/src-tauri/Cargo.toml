@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "aitsnap-modern"
+version = "0.1.0-rc.1"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[workspace]
+members = ["capture-core", "project-core"]
+default-members = ["."]
+
+[dependencies]
+aitsnap-capture-core = { path = "capture-core" }
+aitsnap-project-core = { path = "project-core" }
+rfd = "=0.17.2"
+serde = { version = "=1.0.229", features = ["derive"] }
+tauri = { version = "=2.13.0", features = ["tray-icon"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+  "Win32_Foundation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+tauri-build = "=2.8.0"
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"

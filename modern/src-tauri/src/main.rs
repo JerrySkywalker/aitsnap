@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: Apache-2.0
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod hotkey;
+
+use aitsnap_capture_core::{
+    Display, Rect, RgbaFrame, capture_rect_checked, copy_to_clipboard, displays,
+};
+use aitsnap_project_core::{Asset, ExportReceipt, Scene, Workspace};
+use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
+use serde::Serialize;
+use std::{path::PathBuf, sync::Mutex, time::Duration};
+use tauri::{
+    AppHandle, Manager, State, WebviewWindow,
+    ipc::Response,
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+};
+
+struct Project {
+    workspace: Workspace,
+    layout: Mutex<Vec<Display>>,
+    capture: Mutex<()>,
+    latest: Mutex<Option<RgbaFrame>>,
+    hotkey: Mutex<Option<hotkey::Hotkey>>,
+}
+
+type UiResult<T> = Result<T, String>;
+
+async fn background<T: Send + 'static>(
+    job: impl FnOnce() -> UiResult<T> + Send + 'static,
+) -> UiResult<T> {
+    tauri::async_runtime::spawn_blocking(job)
+        .await
+        .map_err(|_| "本机任务无法完成。".to_owned())?
+}
+
+fn front(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureOptions {
+    displays: Vec<Display>,
+    global_shortcut_active: bool,
+    clipboard_capture_ready: bool,
+}
+
+#[tauri::command]
+fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> {
+    let current = displays().map_err(|e| e.to_string())?;
+    *state.layout.lock().map_err(|_| "显示布局当前不可用。")? = current.clone();
+    Ok(CaptureOptions {
+        displays: current,
+        global_shortcut_active: state
+            .hotkey
+            .lock()
+            .map_err(|_| "热键状态不可用。")?
+            .is_some(),
+        clipboard_capture_ready: state
+            .latest
+            .lock()
+            .map_err(|_| "截图当前不可用。")?
+            .is_some(),
+    })
+}
+
+#[tauri::command]
+async fn capture_selected(
+    app: AppHandle,
+    window: WebviewWindow,
+    rect: Rect,
+    context: String,
+) -> UiResult<Option<Asset>> {
+    if context.chars().count() > 256 {
+        return Err("上下文最多为 256 个字符。".into());
+    }
+    background(move || {
+        let state = app.state::<Project>();
+        let _scope = state
+            .capture
+            .try_lock()
+            .map_err(|_| "已有截图操作正在进行。")?;
+        let selected_layout = state
+            .layout
+            .lock()
+            .map_err(|_| "显示布局当前不可用。")?
+            .clone();
+        if selected_layout.is_empty()
+            || rect.width == 0
+            || rect.height == 0
+            || u64::from(rect.width) * u64::from(rect.height) > 16_777_216
+        {
+            return Err("先刷新显示器并选择有效的物理像素区域。".into());
+        }
+        let message = format!(
+            "将采集所选屏幕区域。\n原点 ({}, {})，大小 {} × {} 物理像素。\n请核对屏幕内容。",
+            rect.x, rect.y, rect.width, rect.height
+        );
+        let accepted = MessageDialog::new()
+            .set_parent(&window)
+            .set_title("确认截取屏幕")
+            .set_description(message)
+            .set_buttons(MessageButtons::YesNo)
+            .show()
+            == MessageDialogResult::Yes;
+        if !accepted {
+            return Ok(None);
+        }
+        window.hide().map_err(|_| "无法隐藏截图工作台。")?;
+        std::thread::sleep(Duration::from_millis(160));
+        let captured = capture_rect_checked(rect, &selected_layout);
+        let shown = window.show();
+        if shown.is_err() {
+            return Err("已尝试恢复截图工作台，但窗口不可用。".into());
+        }
+        let frame = captured.map_err(|e| e.to_string())?;
+        let asset = state
+            .workspace
+            .ingest_rgba(rect.width, rect.height, frame.rgba(), &context)
+            .map_err(|e| e.to_string())?;
+        *state.latest.lock().map_err(|_| "截图当前不可用。")? = Some(frame);
+        Ok(Some(asset))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn copy_latest_capture(app: AppHandle) -> UiResult<()> {
+    background(move || {
+        let state = app.state::<Project>();
+        let image = state.latest.lock().map_err(|_| "截图当前不可用。")?;
+        copy_to_clipboard(image.as_ref().ok_or("请先截取当前会话中的图像。")?)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn asset_entries(app: AppHandle) -> UiResult<Vec<Asset>> {
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .list_assets()
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn thumbnail(app: AppHandle, id: String) -> UiResult<Response> {
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .thumbnail_png(&id, 480)
+            .map(Response::new)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn render_preview(app: AppHandle, scene: Scene) -> UiResult<Response> {
+    background(move || {
+        if u64::from(scene.width) * u64::from(scene.height) > 2_097_152 {
+            return Err("界面预览限 2,097,152 像素。可另行导出大图。".into());
+        }
+        app.state::<Project>()
+            .workspace
+            .render_png(&scene)
+            .map(Response::new)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_png(
+    app: AppHandle,
+    window: WebviewWindow,
+    scene: Scene,
+) -> UiResult<Option<ExportReceipt>> {
+    background(move || {
+        let Some(path) = FileDialog::new()
+            .set_parent(&window)
+            .set_title("导出合成 PNG")
+            .set_file_name("scene.png")
+            .add_filter("PNG", &["png"])
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        app.state::<Project>()
+            .workspace
+            .export_scene(&scene, path)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+fn arguments() -> Result<Option<PathBuf>, std::io::Error> {
+    let mut args = std::env::args_os().skip(1);
+    let Some(flag) = args.next() else {
+        return Ok(None);
+    };
+    let path = args.next().map(PathBuf::from);
+    let diagnostic = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "expected --workspace-dir <existing local folder>",
+        )
+    };
+    if flag != "--workspace-dir" || args.next().is_some() {
+        return Err(diagnostic());
+    }
+    let path = path
+        .filter(|candidate| candidate.is_absolute() && candidate.is_dir())
+        .ok_or_else(diagnostic)?;
+    if path.to_string_lossy().starts_with(r"\\") {
+        return Err(diagnostic());
+    }
+    Ok(Some(path))
+}
+
+fn main() {
+    let override_path = match arguments() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("{error}");
+            return;
+        }
+    };
+    let result = tauri::Builder::default()
+        .setup(move |app| {
+            let root = override_path
+                .clone()
+                .unwrap_or(app.path().app_local_data_dir()?);
+            if !root.exists() {
+                std::fs::create_dir_all(&root)?;
+            }
+            let workspace = Workspace::open(root)?;
+            let show = MenuItem::with_id(app, "show", "打开 AITSnap Modern", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("aitsnap-modern")
+                .menu(&menu)
+                .tooltip("AITSnap Modern")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => front(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            let shortcut = hotkey::register(app.handle().clone());
+            app.manage(Project {
+                workspace,
+                layout: Mutex::new(Vec::new()),
+                capture: Mutex::new(()),
+                latest: Mutex::new(None),
+                hotkey: Mutex::new(shortcut),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            capture_options,
+            capture_selected,
+            copy_latest_capture,
+            asset_entries,
+            thumbnail,
+            render_preview,
+            export_png
+        ])
+        .build(tauri::generate_context!());
+    match result {
+        Ok(app) => app.run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<Project>() {
+                    if let Ok(mut shortcut) = state.hotkey.lock() {
+                        shortcut.take();
+                    }
+                }
+            }
+        }),
+        Err(error) => eprintln!("AITSnap Modern failed: {error}"),
+    }
+}
