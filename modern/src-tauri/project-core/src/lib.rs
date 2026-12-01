@@ -138,6 +138,8 @@ pub struct LayerOptions {
     pub visible: bool,
     pub locked: bool,
     pub missing_source: MissingSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<u8>,
 }
 
 impl Default for LayerOptions {
@@ -149,6 +151,7 @@ impl Default for LayerOptions {
             visible: true,
             locked: false,
             missing_source: MissingSource::Fail,
+            group_id: None,
         }
     }
 }
@@ -164,6 +167,8 @@ impl LayerOptions {
 pub struct Scene {
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<[u8; 4]>,
     pub layers: Vec<Layer>,
 }
 
@@ -254,11 +259,14 @@ impl Workspace {
         output.png()
     }
 
-    /// Render layers back to front over transparent pixels in an independent PNG.
+    /// Render layers back to front over the selected background or transparent pixels.
     pub fn render_png(&self, scene: &Scene) -> Result<Vec<u8>, ProjectError> {
         check_scene(scene)?;
 
         let mut output = image::Canvas::new(scene.width, scene.height)?;
+        if let Some(color) = scene.background {
+            output.fill(color);
+        }
         let mut decoded_pixels = 0;
         for layer in &scene.layers {
             if !layer.options.visible {
@@ -378,6 +386,13 @@ fn check_scene(scene: &Scene) -> Result<(), ProjectError> {
         validate_id(&layer.asset_id)?;
         if !(-360..=360).contains(&layer.options.rotate_degrees) {
             return Err(ProjectError::Invalid("layer rotation exceeds one turn"));
+        }
+        if layer
+            .options
+            .group_id
+            .is_some_and(|id| !(1..=MAX_LAYERS).contains(&usize::from(id)))
+        {
+            return Err(ProjectError::Invalid("layer group is out of range"));
         }
         if let Some(crop) = layer.options.crop {
             image::pixel_bytes(crop.width, crop.height)?;

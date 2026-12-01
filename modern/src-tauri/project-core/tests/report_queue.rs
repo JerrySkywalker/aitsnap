@@ -300,6 +300,7 @@ fn uncertain_publication_recovers_exact_ordered_report_without_replay() {
     let scene = Scene {
         width: 2,
         height: 1,
+        background: None,
         layers: vec![Layer {
             asset_id: original.id.clone(),
             x: 0,

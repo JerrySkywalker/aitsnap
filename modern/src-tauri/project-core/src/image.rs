@@ -214,6 +214,12 @@ impl Canvas {
         })
     }
 
+    pub fn fill(&mut self, color: [u8; 4]) {
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&color);
+        }
+    }
+
     pub fn draw(&mut self, source: &Raster<'_>, x: i32, y: i32, width: u32, height: u32) {
         let clipped = clip(self.width, self.height, x, y, width, height);
         for row in clipped.top..clipped.bottom {

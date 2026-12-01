@@ -1,25 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
+import {
+  defaultLayerOptions, fitLayer, groupSelection, isLayerLocked, placeSelection,
+  record, redo, resizeLayer, toggleSelection, undo, units,
+  type Background, type History, type Layer, type LayerOptions, type MissingSource, type Placement, type Scene,
+} from './sceneLayout';
 
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
 type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureId:string|null };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
-type MissingSource = 'fail'|'skip'|'placeholder';
-type LayerOptions = { crop:Rect|null; rotateDegrees:number; preserveAspect:boolean; visible:boolean; locked:boolean; missingSource:MissingSource };
-type Layer = Rect & { assetId:string; options?:LayerOptions };
-const defaultLayerOptions:LayerOptions = {crop:null,rotateDegrees:0,preserveAspect:false,visible:true,locked:false,missingSource:'fail'};
-type Scene = { width:number; height:number; layers:Layer[] };
 type SceneRevision = { id:string; name:string; savedAtUnixMs:number };
 type ExportReceipt = { sha256:string; bytes:number; width:number; height:number };
 const initialRect: Rect = {x:0,y:0,width:1,height:1};
 const fields: Array<[keyof Rect,string]> = [['x','X'],['y','Y'],['width','宽度'],['height','高度']];
 const message = (error:unknown) => typeof error === 'string' ? error : '本机操作失败。';
+const placements: Array<[Placement, string]> = [
+  ['left', '左对齐'], ['centerX', '水平居中'], ['right', '右对齐'],
+  ['top', '顶对齐'], ['centerY', '垂直居中'], ['bottom', '底对齐'],
+  ['spreadX', '等距水平分布'], ['spreadY', '等距垂直分布'],
+];
+const colorField = (color: Background) => '#' + color.slice(0, 3)
+  .map(channel => channel.toString(16).padStart(2, '0')).join('');
+const readColor = (value: string): Background => [
+  Number.parseInt(value.slice(1, 3), 16), Number.parseInt(value.slice(3, 5), 16),
+  Number.parseInt(value.slice(5, 7), 16), 255,
+];
 
 function NumericRect({value, change, disabled}: {value:Rect; change:(value:Rect)=>void; disabled:boolean}) {
   return <div className="rect-fields">
@@ -90,8 +101,28 @@ function App() {
   const [context,setContext]=useState('');
   const [assets,setAssets]=useState<Asset[]>([]);
   const [selected,setSelected]=useState('');
-  const [layers,setLayers]=useState<Layer[]>([]);
-  const [canvas,setCanvas]=useState({width:1280,height:720});
+  const [history, setHistory] = useState<History>({
+    current: {width: 1280, height: 720, layers: []}, past: [], future: [],
+  });
+  const [selectedLayers, setSelectedLayers] = useState<number[]>([]);
+  const [placement, setPlacement] = useState<Placement>('left');
+  const scene = history.current;
+  const {width, height, layers, background} = scene;
+  const canvas = {width, height};
+  const selection = units(layers, selectedLayers);
+  const selectionEditable = selection.length > 0 && selection.every(unit => !unit.locked);
+  const canPlace = selectionEditable &&
+    selection.length >= (placement === 'spreadX' || placement === 'spreadY' ? 3 : 2);
+  const editScene = (change: (current: Scene) => Scene) => setHistory(current =>
+    record(current, change(current.current)));
+  const setLayers = (change: Layer[] | ((current: Layer[]) => Layer[])) => editScene(current => {
+    const next = typeof change === 'function' ? change(current.layers) : change;
+    return next === current.layers ? current : {...current, layers: next};
+  });
+  const restore = (direction: (current: History) => History) => {
+    setHistory(direction);
+    setSelectedLayers([]);
+  };
   const [view,setView]=useState<{url:string; scene:Scene}|null>(null);
   const [sceneName,setSceneName]=useState('');
   const [revisions,setRevisions]=useState<SceneRevision[]>([]);
@@ -120,7 +151,6 @@ function App() {
   useEffect(() => () => { if (view) URL.revokeObjectURL(view.url); }, [view]);
 
   const asset = assets.find(item => item.id === selected) ?? assets[0];
-  const scene = useMemo<Scene>(()=>({...canvas,layers}),[canvas,layers]);
   const run = async (operation:()=>Promise<void>) => {
     if (busy) return;
     setBusy(true);
@@ -139,6 +169,7 @@ function App() {
   const addLayer = () => {
     if (!asset || layers.length >= 16) return;
     const factor=Math.min(1,canvas.width/asset.width,canvas.height/asset.height);
+    setSelectedLayers([]);
     setLayers([...layers,{assetId:asset.id,x:0,y:0,
       width:Math.max(1,Math.round(asset.width*factor)),height:Math.max(1,Math.round(asset.height*factor))}]);
   };
@@ -147,10 +178,11 @@ function App() {
   };
   const moveLayer = (index:number, offset:number) => {
     const destination=index+offset;
-    if(destination<0||destination>=layers.length||layers[index].options?.locked||layers[destination].options?.locked) return;
+    if (destination < 0 || destination >= layers.length || isLayerLocked(layers, index) || isLayerLocked(layers, destination)) return;
     const updated=layers.slice();
     [updated[index],updated[destination]]=[updated[destination],updated[index]];
     setLayers(updated);
+    setSelectedLayers([]);
   };
   const saveRevision = () => void run(async () => {
     const revision=await invoke<SceneRevision>('save_scene_revision',{name:sceneName,scene});
@@ -162,8 +194,8 @@ function App() {
     const revision=revisions.find(item=>item.id===revisionId);
     if(!revision) return;
     const saved=await invoke<Scene>('open_scene_revision',{id:revision.id});
-    setLayers(saved.layers);
-    setCanvas({width:saved.width,height:saved.height});
+    setHistory(current => record(current, saved));
+    setSelectedLayers([]);
     setSceneName(revision.name);
     setStatus('已载入场景版本。');
   });
@@ -217,25 +249,64 @@ function App() {
         </div>
         <div className="canvas">
           <label>画布宽度<input type="number" min={1} max={4096} disabled={busy} value={canvas.width}
-            onChange={event=>setCanvas({...canvas,width:Math.trunc(event.target.valueAsNumber||0)})}/></label>
+            onChange={event => { const width = Math.trunc(event.target.valueAsNumber || 0); editScene(current => ({...current, width})); }}/></label>
           <label>画布高度<input type="number" min={1} max={4096} disabled={busy} value={canvas.height}
-            onChange={event=>setCanvas({...canvas,height:Math.trunc(event.target.valueAsNumber||0)})}/></label>
+            onChange={event => { const height = Math.trunc(event.target.valueAsNumber || 0); editScene(current => ({...current, height})); }}/></label>
           <button type="button" disabled={busy||!asset||layers.length>=16||canvas.width<1||canvas.height<1}
             onClick={addLayer}>加入所选原图</button>
         </div>
+        <div className="canvas">
+          <label>画布背景<select value={background ? 'solid' : 'transparent'} disabled={busy}
+            onChange={event => {
+              const choice = event.target.value === 'solid' ? [255, 255, 255, 255] as Background : undefined;
+              editScene(current => ({...current, background: choice}));
+            }}>
+            <option value="transparent">透明</option>
+            <option value="solid">纯色</option>
+          </select></label>
+          {background && <label>背景颜色<input type="color" value={colorField(background)} disabled={busy}
+            onChange={event => {
+              const color = readColor(event.target.value);
+              editScene(current => ({...current, background: color}));
+            }}/></label>}
+          <button type="button" disabled={busy || history.past.length === 0} onClick={() => restore(undo)}>撤销</button>
+          <button type="button" disabled={busy || history.future.length === 0} onClick={() => restore(redo)}>重做</button>
+        </div>
+        {layers.length > 1 && <div className="canvas">
+          <button type="button" disabled={busy || !selectionEditable || selection.length < 2}
+            onClick={() => setLayers(layers => groupSelection(layers, selectedLayers, true))}>组合所选图层</button>
+          <button type="button" disabled={busy || !selectionEditable ||
+              !selectedLayers.some(index => layers[index]?.options?.groupId !== undefined)}
+            onClick={() => setLayers(layers => groupSelection(layers, selectedLayers, false))}>取消组合</button>
+          <label>对齐和分布<select value={placement} disabled={busy}
+            onChange={event => setPlacement(event.target.value as Placement)}>
+            {placements.map(([action, label]) => <option key={action} value={action}>{label}</option>)}
+          </select></label>
+          <button type="button" disabled={busy || !canPlace}
+            onClick={() => setLayers(layers => placeSelection(layers, selectedLayers, placement))}>调整位置</button>
+        </div>}
         <ol className="layers">{layers.map((layer,index)=>{
           const layerOptions=layer.options??defaultLayerOptions;
           const source=assets.find(item=>item.id===layer.assetId);
-          const layerLocked=busy||layerOptions.locked;
+          const layerLocked = busy || isLayerLocked(layers, index);
           return <li key={index}>
-          <div><strong>图层 {index+1}</strong>
+          <div><strong>图层 {index+1}</strong> {layerOptions.groupId !== undefined && <span>组 {layerOptions.groupId}</span>}
             <div className="actions">
-              <button type="button" disabled={layerLocked||index===0||layers[index-1]?.options?.locked} aria-label={'图层 '+(index+1)+' 上移'} onClick={()=>moveLayer(index,-1)}>上移</button>
-              <button type="button" disabled={layerLocked||index===layers.length-1||layers[index+1]?.options?.locked} aria-label={'图层 '+(index+1)+' 下移'} onClick={()=>moveLayer(index,1)}>下移</button>
-              <button type="button" disabled={layerLocked} onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button>
+              {layers.length > 1 && <label className="check"><input type="checkbox" disabled={busy}
+                aria-label={'选取图层 ' + (index+1)} checked={selectedLayers.includes(index)}
+                onChange={() => setSelectedLayers(selected => toggleSelection(layers, selected, index))}/>选取</label>}
+              <button type="button" disabled={layerLocked||index===0||isLayerLocked(layers, index-1)} aria-label={'图层 '+(index+1)+' 上移'} onClick={()=>moveLayer(index,-1)}>上移</button>
+              <button type="button" disabled={layerLocked||index===layers.length-1||isLayerLocked(layers, index+1)} aria-label={'图层 '+(index+1)+' 下移'} onClick={()=>moveLayer(index,1)}>下移</button>
+              <button type="button" disabled={layerLocked}
+                onClick={() => setLayers(layers => fitLayer(layers, index, canvas))}>适配画布</button>
+              <button type="button" disabled={layerLocked} onClick={() => {
+                setSelectedLayers([]);
+                setLayers(layers => layers.filter((_, i) => i !== index));
+              }}>移除图层</button>
             </div>
           </div>
-          <NumericRect value={layer} disabled={layerLocked} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
+          <NumericRect value={layer} disabled={layerLocked}
+            change={rect => setLayers(layers => resizeLayer(layers, index, rect))}/>
           <details className="layer-options">
             <summary>图层选项</summary>
             <label className="check"><input type="checkbox" disabled={busy} checked={layerOptions.visible}

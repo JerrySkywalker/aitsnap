@@ -43,6 +43,7 @@ fn concurrent_publish_to_one_new_target_has_one_winner() {
     let scene = Scene {
         width: 1,
         height: 1,
+        background: None,
         layers: vec![Layer {
             asset_id: source.id,
             x: 0,

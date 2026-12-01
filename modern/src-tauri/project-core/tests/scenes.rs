@@ -37,6 +37,7 @@ fn deterministic_clipping_alpha_and_no_overwrite_leave_originals_identical() {
     let scene = Scene {
         width: 3,
         height: 2,
+        background: None,
         layers: vec![
             Layer {
                 asset_id: original.id.clone(),
@@ -135,6 +136,7 @@ fn rejects_unsafe_destinations_and_inputs_before_publish() {
     let scene = Scene {
         width: 1,
         height: 1,
+        background: None,
         layers: vec![Layer {
             asset_id: asset.id.clone(),
             x: i32::MIN,
@@ -169,6 +171,7 @@ fn rejects_unsafe_destinations_and_inputs_before_publish() {
             .render_png(&Scene {
                 width: 1,
                 height: 1,
+                background: None,
                 layers: vec![]
             })
             .is_err()
@@ -178,6 +181,7 @@ fn rejects_unsafe_destinations_and_inputs_before_publish() {
             .render_png(&Scene {
                 width: 1,
                 height: 1,
+                background: None,
                 layers: vec![Layer {
                     asset_id: "b".repeat(64),
                     x: 0,
@@ -222,6 +226,7 @@ fn saved_scene_revisions_reopen_in_order_and_reject_replaced_originals() {
     let scene = Scene {
         width: 1,
         height: 1,
+        background: None,
         layers: vec![layer(red.id.clone()), layer(green.id.clone())],
     };
     let first = workspace.save_scene("layer order", scene.clone()).unwrap();
@@ -274,6 +279,7 @@ fn editable_layers_crop_rotate_and_distinguish_integrity_from_missing() {
     let mut scene = Scene {
         width: 2,
         height: 2,
+        background: None,
         layers: vec![Layer {
             asset_id: source.id.clone(),
             x: 0,
@@ -284,6 +290,7 @@ fn editable_layers_crop_rotate_and_distinguish_integrity_from_missing() {
         }],
     };
     let original_record = serde_json::to_vec(&scene).unwrap();
+    assert!(!String::from_utf8_lossy(&original_record).contains("background"));
     assert!(!String::from_utf8_lossy(&original_record).contains("options"));
     assert_eq!(
         serde_json::from_slice::<Scene>(&original_record).unwrap(),
@@ -311,6 +318,19 @@ fn editable_layers_crop_rotate_and_distinguish_integrity_from_missing() {
         decode(&workspace.render_png(&scene).unwrap()).2,
         [GREEN, TRANSPARENT, WHITE, TRANSPARENT].concat()
     );
+    // The chosen background fills only the pixels left empty by the image.
+    scene.background = Some(BLUE);
+    scene.layers[0].options.group_id = Some(2);
+    let with_background = workspace.save_scene("grouped", scene.clone()).unwrap();
+    assert_eq!(workspace.load_scene(&with_background.id).unwrap(), scene);
+    assert_eq!(
+        decode(&workspace.render_png(&scene).unwrap()).2,
+        [GREEN, BLUE, WHITE, BLUE].concat()
+    );
+    scene.layers[0].options.group_id = Some(0);
+    assert!(workspace.render_png(&scene).is_err());
+    scene.layers[0].options.group_id = None;
+    scene.background = None;
     scene.layers[0].options.crop = Some(SourceCrop {
         x: 2,
         y: 0,
