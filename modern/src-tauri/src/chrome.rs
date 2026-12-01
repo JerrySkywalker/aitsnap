@@ -3,10 +3,7 @@
 use crate::{Project, UiResult, background, hotkey};
 use aitsnap_project_core::Workspace;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{
     App, AppHandle, Emitter, EventTarget, Manager, State, Window, WindowEvent,
     menu::{Menu, MenuItem},
@@ -148,6 +145,24 @@ pub struct Controls {
     notice: Option<String>,
 }
 
+#[derive(Default)]
+struct PendingPresses(Mutex<[Option<hotkey::Trigger>; 2]>);
+
+impl PendingPresses {
+    // One scheduled callback serves the newest actual press in its slot,
+    // retaining the immutable revision captured by the native owner.
+    fn enqueue(&self, trigger: hotkey::Trigger) -> bool {
+        let Ok(mut slots) = self.0.lock() else {
+            return false;
+        };
+        slots[trigger.slot].replace(trigger).is_none()
+    }
+
+    fn take(&self, slot: usize) -> Option<hotkey::Trigger> {
+        self.0.lock().ok()?.get_mut(slot)?.take()
+    }
+}
+
 struct Runtime {
     preferences: Preferences,
     revision: u64,
@@ -225,27 +240,24 @@ impl Runtime {
         }
         let eligible = eligible_chords(self.chords, self.missing_profiles);
         let app = app.clone();
-        // A stream of messages can queue at most one action for each slot.
-        let queued = [
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        ];
+        let queued = Arc::new(PendingPresses::default());
         self.registration =
             hotkey::Registration::start(eligible, self.generation, move |trigger| {
                 let slot = trigger.slot;
-                if queued[slot].swap(true, Ordering::AcqRel) {
+                if !queued.enqueue(trigger) {
                     return;
                 }
-                let flag = Arc::clone(&queued[slot]);
+                let pending = Arc::clone(&queued);
                 let target = app.clone();
                 if app
                     .run_on_main_thread(move || {
-                        ForegroundAction::Hotkey(trigger).activate(&target);
-                        flag.store(false, Ordering::Release);
+                        if let Some(trigger) = pending.take(slot) {
+                            ForegroundAction::Hotkey(trigger).activate(&target);
+                        }
                     })
                     .is_err()
                 {
-                    queued[slot].store(false, Ordering::Release);
+                    queued.take(slot);
                 }
             });
     }
@@ -425,6 +437,7 @@ fn shortcut_problem(finish: hotkey::Finish) -> &'static str {
     match finish {
         hotkey::Finish::Complete => "",
         hotkey::Finish::CleanupPending => "系统未释放一个待清理的热键。请重试注册。",
+        hotkey::Finish::Unconfirmed => "热键服务暂未确认操作结果。请查看注册状态。",
         hotkey::Finish::WorkerUnavailable => "热键服务已停止，原有注册可能已失效。请重试注册。",
     }
 }
@@ -681,6 +694,31 @@ pub fn release(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_press_replaces_stale_slot_without_needing_another_scheduled_callback() {
+        let pending = PendingPresses::default();
+        let old = hotkey::Trigger {
+            slot: 0,
+            revision: 4,
+        };
+        let fresh = hotkey::Trigger {
+            slot: 0,
+            revision: 5,
+        };
+        let other = hotkey::Trigger {
+            slot: 1,
+            revision: 5,
+        };
+        assert!(pending.enqueue(old));
+        assert!(!pending.enqueue(fresh));
+        assert!(!pending.enqueue(fresh));
+        assert!(pending.enqueue(other));
+        assert_eq!(pending.take(0), Some(fresh));
+        assert_eq!(pending.take(0), None);
+        assert_eq!(pending.take(1), Some(other));
+        assert!(pending.enqueue(fresh));
+    }
 
     #[test]
     fn default_preserves_the_existing_shortcut_and_visible_startup() {

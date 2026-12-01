@@ -92,6 +92,7 @@ pub struct Trigger {
 pub enum Finish {
     Complete,
     CleanupPending,
+    Unconfirmed,
     WorkerUnavailable,
 }
 
@@ -136,23 +137,25 @@ impl Registration {
     }
 
     pub fn statuses(&self) -> [Status; 2] {
-        if self.running() {
-            self.statuses
-        } else {
-            self.statuses.map(inactive)
+        #[cfg(windows)]
+        if let Some(worker) = &self.worker {
+            let current = worker.statuses();
+            return if worker.finished() {
+                current.map(inactive)
+            } else {
+                current
+            };
         }
+        self.statuses.map(inactive)
     }
 
     pub fn prepare(&mut self, chords: [Option<Chord>; 2]) -> Result<Prepared<'_>, Finish> {
         let statuses = idle_statuses(chords, false);
         #[cfg(windows)]
         let statuses = match &self.worker {
-            Some(worker) => match worker.request(native::Command::Prepare(chords)) {
-                Some(native::Reply::Prepared(statuses)) => statuses,
-                _ => {
-                    self.worker.take();
-                    return Err(Finish::WorkerUnavailable);
-                }
+            Some(worker) => match worker.request(native::Command::Prepare(chords))? {
+                native::Reply::Prepared(statuses) => statuses,
+                _ => return Err(Finish::Unconfirmed),
             },
             None => statuses,
         };
@@ -167,14 +170,12 @@ impl Registration {
         #[cfg(windows)]
         if let Some(worker) = &self.worker {
             let command = revision.map_or(native::Command::Abort, native::Command::Commit);
-            match worker.request(command) {
-                Some(native::Reply::Finished(true)) => return Finish::Complete,
-                Some(native::Reply::Finished(false)) => return Finish::CleanupPending,
-                _ => {
-                    self.worker.take();
-                    return Finish::WorkerUnavailable;
-                }
-            }
+            return match worker.request(command) {
+                Ok(native::Reply::Finished(true)) => Finish::Complete,
+                Ok(native::Reply::Finished(false)) => Finish::CleanupPending,
+                Ok(_) => Finish::Unconfirmed,
+                Err(finish) => finish,
+            };
         }
         let _ = revision;
         Finish::Complete
@@ -191,7 +192,9 @@ impl Prepared<'_> {
     pub fn commit(mut self, revision: u64) -> Finish {
         self.completed = true;
         let finish = self.registration.finish(Some(revision));
-        self.registration.statuses = self.statuses;
+        if matches!(finish, Finish::Complete | Finish::CleanupPending) {
+            self.registration.statuses = self.statuses;
+        }
         finish
     }
 
@@ -226,18 +229,22 @@ fn inactive(status: Status) -> Status {
 
 #[cfg(windows)]
 mod native {
-    use super::{Chord, Status, Trigger};
+    use super::{Chord, Finish, Status, Trigger, idle_statuses};
     use std::{
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::{null, null_mut},
-        sync::{Arc, mpsc},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
         thread::{self, JoinHandle},
         time::Duration,
     };
     use windows_sys::Win32::{
         Foundation::{
             ERROR_HOTKEY_ALREADY_REGISTERED, ERROR_HOTKEY_NOT_REGISTERED, GetLastError,
-            WAIT_OBJECT_0,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         System::Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent},
         UI::{
@@ -253,6 +260,7 @@ mod native {
     const FIRST_ID: usize = 0x4150;
     const WAKE: u32 = WM_APP + 1;
     const RESPONSE_LIMIT: Duration = Duration::from_secs(3);
+    const SETTLE_POLL_MS: u32 = 50;
 
     pub(super) enum Command {
         Prepare([Option<Chord>; 2]),
@@ -263,18 +271,22 @@ mod native {
     pub(super) enum Reply {
         Prepared([Status; 2]),
         Finished(bool),
+        Unconfirmed,
     }
 
     struct Request {
         command: Command,
         reply: mpsc::SyncSender<Reply>,
+        cancelled: Arc<AtomicBool>,
     }
 
     pub(super) struct Worker {
         stop: Arc<OwnedHandle>,
         thread: Option<JoinHandle<()>>,
         thread_id: u32,
-        commands: mpsc::Sender<Request>,
+        commands: mpsc::SyncSender<Request>,
+        committed: Arc<Mutex<[Status; 2]>>,
+        fallback: Arc<AtomicBool>,
     }
 
     impl Worker {
@@ -291,7 +303,11 @@ mod native {
             let stop = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
             let worker_stop = Arc::clone(&stop);
             let (ready, started) = mpsc::sync_channel(1);
-            let (commands, requests) = mpsc::channel::<Request>();
+            let (commands, requests) = mpsc::sync_channel(1);
+            let committed = Arc::new(Mutex::new(idle_statuses(chords, false)));
+            let worker_committed = Arc::clone(&committed);
+            let fallback = Arc::new(AtomicBool::new(false));
+            let worker_fallback = Arc::clone(&fallback);
             let thread = thread::Builder::new()
                 .name("aitsnap-hotkey".into())
                 .spawn(move || {
@@ -301,6 +317,10 @@ mod native {
                     let mut bindings = NativeBindings::default();
                     let statuses = bindings.prepare(chords);
                     bindings.commit(revision);
+                    *worker_committed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses;
+                    let mut prepared = None;
                     if ready
                         .send((unsafe { GetCurrentThreadId() }, statuses))
                         .is_err()
@@ -309,17 +329,41 @@ mod native {
                     }
                     let handle = worker_stop.as_raw_handle();
                     loop {
+                        // Poll only while a provisional plan needs settlement. A failed wake
+                        // cannot leave that plan held indefinitely on a live owner thread.
+                        let timeout = if prepared.is_some() {
+                            SETTLE_POLL_MS
+                        } else {
+                            INFINITE
+                        };
                         let ready = unsafe {
                             MsgWaitForMultipleObjectsEx(
                                 1,
                                 &handle,
-                                INFINITE,
+                                timeout,
                                 QS_HOTKEY | QS_POSTMESSAGE,
                                 MWMO_INPUTAVAILABLE,
                             )
                         };
-                        if ready != WAIT_OBJECT_0 + 1 {
+                        if ready != WAIT_OBJECT_0 + 1 && ready != WAIT_TIMEOUT {
                             break;
+                        }
+                        if prepared.is_some()
+                            && (ready == WAIT_TIMEOUT
+                                || worker_fallback.swap(false, Ordering::AcqRel))
+                            && let Ok(request) = requests.try_recv()
+                        {
+                            service_request(
+                                request,
+                                &mut bindings.0,
+                                &mut prepared,
+                                &worker_committed,
+                                register,
+                                unregister,
+                            );
+                        }
+                        if ready == WAIT_TIMEOUT {
+                            continue;
                         }
                         let available =
                             unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) };
@@ -329,18 +373,17 @@ mod native {
                         match message.message {
                             WM_QUIT => break,
                             WAKE if message.hwnd.is_null() => {
-                                // The queue marker carries no trusted data. Only the private Rust channel supplies commands.
+                                // Only the private mailbox supplies commands.
+                                worker_fallback.store(false, Ordering::Release);
                                 if let Ok(request) = requests.try_recv() {
-                                    let reply = match request.command {
-                                        Command::Prepare(chords) => {
-                                            Reply::Prepared(bindings.prepare(chords))
-                                        }
-                                        Command::Commit(revision) => {
-                                            Reply::Finished(bindings.commit(revision))
-                                        }
-                                        Command::Abort => Reply::Finished(bindings.abort()),
-                                    };
-                                    let _ = request.reply.send(reply);
+                                    service_request(
+                                        request,
+                                        &mut bindings.0,
+                                        &mut prepared,
+                                        &worker_committed,
+                                        register,
+                                        unregister,
+                                    );
                                 }
                             }
                             WM_HOTKEY if message.hwnd.is_null() => {
@@ -361,6 +404,8 @@ mod native {
                 thread: Some(thread),
                 thread_id: started.as_ref().map_or(0, |(id, _)| *id),
                 commands,
+                committed,
+                fallback,
             };
             Some((worker, started.ok()?.1))
         }
@@ -369,14 +414,104 @@ mod native {
             self.thread.as_ref().is_some_and(JoinHandle::is_finished)
         }
 
-        pub(super) fn request(&self, command: Command) -> Option<Reply> {
-            let (reply, response) = mpsc::sync_channel(1);
-            self.commands.send(Request { command, reply }).ok()?;
-            // WM_HOTKEY is read in queue order and tagged with the current action revision before dispatch.
-            if unsafe { PostThreadMessageW(self.thread_id, WAKE, 0, 0) } == 0 {
-                return None;
+        pub(super) fn statuses(&self) -> [Status; 2] {
+            *self
+                .committed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        pub(super) fn request(&self, command: Command) -> Result<Reply, Finish> {
+            submit(
+                &self.commands,
+                command,
+                || {
+                    let posted = unsafe { PostThreadMessageW(self.thread_id, WAKE, 0, 0) } != 0;
+                    if !posted {
+                        self.fallback.store(true, Ordering::Release);
+                    }
+                    posted
+                },
+                RESPONSE_LIMIT,
+            )
+        }
+    }
+
+    // A late operation can occupy one mailbox entry without growing the queue.
+    fn submit(
+        commands: &mpsc::SyncSender<Request>,
+        command: Command,
+        notify: impl FnOnce() -> bool,
+        limit: Duration,
+    ) -> Result<Reply, Finish> {
+        let (reply, response) = mpsc::sync_channel(0);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = Request {
+            command,
+            reply,
+            cancelled: Arc::clone(&cancelled),
+        };
+        match commands.try_send(request) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                notify();
+                return Err(Finish::Unconfirmed);
             }
-            response.recv_timeout(RESPONSE_LIMIT).ok()
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(Finish::WorkerUnavailable),
+        }
+        if notify()
+            && let Ok(reply) = response.recv_timeout(limit)
+        {
+            return Ok(reply);
+        }
+        cancelled.store(true, Ordering::Release);
+        Err(Finish::Unconfirmed)
+    }
+
+    fn service_request(
+        request: Request,
+        bindings: &mut Bindings,
+        prepared: &mut Option<[Status; 2]>,
+        committed: &Mutex<[Status; 2]>,
+        mut register: impl FnMut(usize, Chord) -> Status,
+        mut unregister: impl FnMut(usize) -> bool,
+    ) {
+        match request.command {
+            Command::Prepare(chords) => {
+                if request.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if prepared.is_some() {
+                    let _ = request.reply.send(Reply::Unconfirmed);
+                    return;
+                }
+                let statuses = bindings.prepare(chords, &mut register);
+                // A candidate remains provisional until the application actually
+                // receives its acknowledgement. Abandoning it spares active IDs.
+                if request.reply.send(Reply::Prepared(statuses)).is_ok() {
+                    *prepared = Some(statuses);
+                } else {
+                    bindings.abort(&mut unregister);
+                }
+            }
+            Command::Commit(revision) => {
+                let Some(statuses) = prepared.take() else {
+                    let _ = request.reply.send(Reply::Unconfirmed);
+                    return;
+                };
+                let clean = bindings.commit(revision, &mut unregister);
+                *committed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses;
+                let _ = request.reply.send(Reply::Finished(clean));
+            }
+            Command::Abort => {
+                prepared.take();
+                // An absent waiter must not cancel settlement of a staged plan.
+                let _ = request
+                    .reply
+                    .send(Reply::Finished(bindings.abort(&mut unregister)));
+            }
         }
     }
 
@@ -394,29 +529,27 @@ mod native {
 
     impl NativeBindings {
         fn prepare(&mut self, chords: [Option<Chord>; 2]) -> [Status; 2] {
-            self.0.prepare(chords, |id, chord| {
-                let ok = unsafe {
-                    RegisterHotKey(
-                        null_mut(),
-                        id as i32,
-                        chord.modifiers | MOD_NOREPEAT,
-                        chord.key,
-                    )
-                };
-                if ok == 0 {
-                    registration_failure(unsafe { GetLastError() })
-                } else {
-                    Status::Active
-                }
-            })
+            self.0.prepare(chords, register)
         }
 
         fn commit(&mut self, revision: u64) -> bool {
             self.0.commit(revision, unregister)
         }
+    }
 
-        fn abort(&mut self) -> bool {
-            self.0.abort(unregister)
+    fn register(id: usize, chord: Chord) -> Status {
+        let ok = unsafe {
+            RegisterHotKey(
+                null_mut(),
+                id as i32,
+                chord.modifiers | MOD_NOREPEAT,
+                chord.key,
+            )
+        };
+        if ok == 0 {
+            registration_failure(unsafe { GetLastError() })
+        } else {
+            Status::Active
         }
     }
 
@@ -693,6 +826,167 @@ mod native {
             );
         }
 
+        #[test]
+        fn failed_wake_and_timeout_leave_active_bindings_and_bound_the_mailbox() {
+            let current = chord("Ctrl+Shift+F8");
+            let candidate = chord("Ctrl+Shift+F9");
+            let mut bindings = Bindings::default();
+            let reported = bindings.prepare([Some(current), None], |_, _| Status::Active);
+            assert!(bindings.commit(1, |_| unreachable!()));
+            let reported = Mutex::new(reported);
+            let mut prepared = None;
+            let (send, receive) = mpsc::sync_channel(1);
+
+            for posted in [false, true] {
+                let result = submit(
+                    &send,
+                    Command::Prepare([Some(candidate), None]),
+                    || posted,
+                    Duration::ZERO,
+                );
+                assert!(matches!(result, Err(Finish::Unconfirmed)));
+                let mut retry_woke = false;
+                let retry = submit(
+                    &send,
+                    Command::Prepare([Some(candidate), None]),
+                    || {
+                        retry_woke = true;
+                        true
+                    },
+                    Duration::ZERO,
+                );
+                assert!(matches!(retry, Err(Finish::Unconfirmed)));
+                assert!(retry_woke);
+                let abandoned = receive.try_recv().unwrap();
+                service_request(
+                    abandoned,
+                    &mut bindings,
+                    &mut prepared,
+                    &reported,
+                    |_, _| panic!("abandoned request must not register"),
+                    |_| panic!("active binding must not be released"),
+                );
+                assert!(receive.try_recv().is_err());
+                assert!(prepared.is_none());
+                assert_eq!(
+                    bindings.message(FIRST_ID, chord_data(current)),
+                    Some(Trigger {
+                        slot: 0,
+                        revision: 1
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn owner_releases_only_provisional_ids_if_prepared_reply_loses_its_waiter() {
+            let current = chord("Ctrl+Shift+F8");
+            let candidate = chord("Ctrl+Shift+F9");
+            let mut bindings = Bindings::default();
+            let reported = bindings.prepare([Some(current), None], |_, _| Status::Active);
+            assert!(bindings.commit(1, |_| unreachable!()));
+            let reported = Mutex::new(reported);
+            let mut prepared = None;
+            let (reply, response) = mpsc::sync_channel(0);
+            drop(response);
+            let performed = Request {
+                command: Command::Prepare([Some(candidate), None]),
+                reply,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            };
+            let mut released = Vec::new();
+            service_request(
+                performed,
+                &mut bindings,
+                &mut prepared,
+                &reported,
+                |_, _| Status::Active,
+                |id| {
+                    released.push(id);
+                    true
+                },
+            );
+            assert!(prepared.is_none());
+            assert_eq!(released, [FIRST_ID + 1]);
+            assert_eq!(
+                bindings.message(FIRST_ID, chord_data(current)),
+                Some(Trigger {
+                    slot: 0,
+                    revision: 1
+                })
+            );
+        }
+
+        #[test]
+        fn deferred_abort_and_durable_commit_settle_without_destroying_the_owner() {
+            let current = chord("Ctrl+Shift+F8");
+            let candidate = chord("Ctrl+Shift+F9");
+            let mut bindings = Bindings::default();
+            let old_statuses = bindings.prepare([Some(current), None], |_, _| Status::Active);
+            assert!(bindings.commit(1, |_| unreachable!()));
+            let reported = Mutex::new(old_statuses);
+            let (send, receive) = mpsc::sync_channel(1);
+
+            let mut prepared =
+                Some(bindings.prepare([None, Some(candidate)], |_, _| Status::Active));
+            assert!(matches!(
+                submit(&send, Command::Abort, || false, Duration::ZERO),
+                Err(Finish::Unconfirmed)
+            ));
+            assert_eq!(*reported.lock().unwrap(), old_statuses);
+            let mut released = Vec::new();
+            service_request(
+                receive.try_recv().unwrap(),
+                &mut bindings,
+                &mut prepared,
+                &reported,
+                |_, _| unreachable!(),
+                |id| {
+                    released.push(id);
+                    true
+                },
+            );
+            assert_eq!(released, [FIRST_ID + 1]);
+            assert_eq!(
+                bindings.message(FIRST_ID, chord_data(current)),
+                Some(Trigger {
+                    slot: 0,
+                    revision: 1
+                })
+            );
+
+            prepared = Some(bindings.prepare([None, Some(candidate)], |_, _| Status::Active));
+            assert!(matches!(
+                submit(&send, Command::Commit(2), || false, Duration::ZERO),
+                Err(Finish::Unconfirmed)
+            ));
+            assert_eq!(*reported.lock().unwrap(), old_statuses);
+            released.clear();
+            service_request(
+                receive.try_recv().unwrap(),
+                &mut bindings,
+                &mut prepared,
+                &reported,
+                |_, _| unreachable!(),
+                |id| {
+                    released.push(id);
+                    true
+                },
+            );
+            assert_eq!(released, [FIRST_ID]);
+            assert_eq!(
+                *reported.lock().unwrap(),
+                [Status::Disabled, Status::Active]
+            );
+            assert_eq!(
+                bindings.message(FIRST_ID + 1, chord_data(candidate)),
+                Some(Trigger {
+                    slot: 1,
+                    revision: 2
+                })
+            );
+        }
+
         fn chord(text: &str) -> Chord {
             Chord::parse(text).unwrap().0
         }
@@ -824,11 +1118,11 @@ mod native {
             let alternate = [None, Some(chord)];
             assert!(matches!(
                 owner.request(Command::Prepare(alternate)),
-                Some(Reply::Prepared([Status::Disabled, Status::Active]))
+                Ok(Reply::Prepared([Status::Disabled, Status::Active]))
             ));
             assert!(matches!(
                 owner.request(Command::Abort),
-                Some(Reply::Finished(true))
+                Ok(Reply::Finished(true))
             ));
             assert_ne!(
                 unsafe { PostThreadMessageW(owner.thread_id, WM_HOTKEY, FIRST_ID, data) },
@@ -843,11 +1137,11 @@ mod native {
             );
             assert!(matches!(
                 owner.request(Command::Prepare(alternate)),
-                Some(Reply::Prepared([Status::Disabled, Status::Active]))
+                Ok(Reply::Prepared([Status::Disabled, Status::Active]))
             ));
             assert!(matches!(
                 owner.request(Command::Commit(2)),
-                Some(Reply::Finished(true))
+                Ok(Reply::Finished(true))
             ));
             assert_ne!(
                 unsafe { PostThreadMessageW(owner.thread_id, WM_HOTKEY, FIRST_ID, data) },
