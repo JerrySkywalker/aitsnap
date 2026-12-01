@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{
-    CaptureError, Display, Rect, RgbaFrame, batch::capture_batch_with, capture_with, clipboard_dib,
-};
+use super::{CaptureError, Display, Rect, RgbaFrame, batch::capture_batch_with, clipboard_dib};
 use std::{
     ffi::c_void,
     mem::size_of,
@@ -13,12 +11,12 @@ use windows_sys::{
     Win32::{
         Foundation::{GetLastError, GlobalFree, HGLOBAL, HWND, LPARAM, RECT, SetLastError},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CombineRgn,
-            CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS,
-            DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW, DeleteDC, DeleteObject,
-            EnumDisplayDevicesW, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP,
-            HDC, HGDIOBJ, HMONITOR, HRGN, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
-            NULLREGION, RGN_OR, ROP_CODE, ReleaseDC, SRCCOPY, SelectClipRgn, SelectObject,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CombineRgn, CreateCompatibleDC,
+            CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS, DISPLAY_DEVICE_MIRRORING_DRIVER,
+            DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW, EnumDisplayMonitors,
+            GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, HRGN,
+            MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow, NULLREGION, RGN_OR, ROP_CODE,
+            SelectClipRgn, SelectObject,
         },
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -328,24 +326,6 @@ pub(super) fn displays() -> Result<Vec<Display>, CaptureError> {
     enumerate_displays()
 }
 
-struct ScreenDc(HDC);
-
-impl ScreenDc {
-    fn open() -> Result<Self, CaptureError> {
-        let dc = unsafe { GetDC(ptr::null_mut()) };
-        if dc.is_null() {
-            return Err(win32_error("GetDC"));
-        }
-        Ok(Self(dc))
-    }
-}
-
-impl Drop for ScreenDc {
-    fn drop(&mut self) {
-        unsafe { ReleaseDC(ptr::null_mut(), self.0) };
-    }
-}
-
 struct MemoryDc(HDC);
 
 impl Drop for MemoryDc {
@@ -442,6 +422,7 @@ impl Drop for Surface {
     }
 }
 
+#[cfg(test)]
 fn copy_from_dc(
     source: HDC,
     source_x: i32,
@@ -545,23 +526,9 @@ fn select_capture_union(
     Ok(())
 }
 
-pub(super) fn capture(rect: Rect, expected: Option<&[Display]>) -> Result<RgbaFrame, CaptureError> {
-    let _coordinates = PhysicalCoordinates::enter()?;
-    capture_with(
-        rect,
-        expected,
-        require_interactive_desktop,
-        enumerate_displays,
-        |rect| {
-            let screen = ScreenDc::open()?;
-            copy_from_dc(screen.0, rect.x, rect.y, rect, SRCCOPY | CAPTUREBLT)
-        },
-    )
-}
-
 pub(super) fn capture_batch(
     rects: &[Rect],
-    expected: &[Display],
+    expected: Option<&[Display]>,
 ) -> Result<Vec<RgbaFrame>, CaptureError> {
     let _coordinates = PhysicalCoordinates::enter()?;
     capture_batch_with(

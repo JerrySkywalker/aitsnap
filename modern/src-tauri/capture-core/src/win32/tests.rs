@@ -3,7 +3,7 @@
 use super::*;
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{CreateSolidBrush, FillRect},
+    Graphics::Gdi::{CreateSolidBrush, FillRect, SRCCOPY},
     System::LibraryLoader::GetModuleHandleW,
     UI::WindowsAndMessaging::{
         DefWindowProcW, IsWindow, IsWindowVisible, PRF_CLIENT, RegisterClassW, SendMessageW,

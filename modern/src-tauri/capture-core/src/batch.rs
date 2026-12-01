@@ -17,14 +17,14 @@ pub(super) struct Acquisition {
 
 pub(super) fn capture_batch_with<Source: PartialEq, Device>(
     rects: &[Rect],
-    expected: &[Display],
+    expected: Option<&[Display]>,
     require_interactive: impl Fn() -> Result<(), CaptureError>,
     read_snapshot: impl Fn() -> Result<(Vec<Display>, Vec<Source>), CaptureError>,
     mut open: impl FnMut(&Source) -> Result<Device, CaptureError>,
     mut acquire: impl FnMut(&Device, &Acquisition) -> Result<RgbaFrame, CaptureError>,
 ) -> Result<Vec<RgbaFrame>, CaptureError> {
     guarded_capture(
-        Some(expected),
+        expected,
         &require_interactive,
         read_snapshot,
         |observed, sources| {

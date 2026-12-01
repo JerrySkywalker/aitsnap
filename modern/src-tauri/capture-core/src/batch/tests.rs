@@ -45,7 +45,7 @@ fn capture_test_batch(
 ) -> Result<Vec<RgbaFrame>, CaptureError> {
     capture_batch_with(
         selections,
-        expected,
+        Some(expected),
         require,
         || {
             read().map(|layout| {
@@ -257,7 +257,7 @@ fn checks_frozen_device_identity_even_when_visible_geometry_matches() {
     let transferred = Cell::new(false);
     let result = capture_batch_with(
         &[area],
-        &layout,
+        Some(&layout),
         || Ok(()),
         || Ok((layout.to_vec(), vec![if transferred.get() { 2 } else { 1 }])),
         |source| Ok(*source),

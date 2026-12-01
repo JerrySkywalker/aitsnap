@@ -225,7 +225,7 @@ pub fn capture_rects_checked(
 ) -> Result<Vec<RgbaFrame>, CaptureError> {
     validate_batch_rects(rects)?;
     #[cfg(windows)]
-    return win32::capture_batch(rects, displayed_layout);
+    return win32::capture_batch(rects, Some(displayed_layout));
 
     #[cfg(not(windows))]
     {
@@ -254,7 +254,9 @@ fn validate_batch_rects(rects: &[Rect]) -> Result<(), CaptureError> {
 fn capture(rect: Rect, expected: Option<&[Display]>) -> Result<RgbaFrame, CaptureError> {
     rect.byte_len()?;
     #[cfg(windows)]
-    return win32::capture(rect, expected);
+    return win32::capture_batch(&[rect], expected)?
+        .pop()
+        .ok_or(CaptureError::PixelLengthMismatch);
 
     #[cfg(not(windows))]
     {
@@ -350,7 +352,7 @@ impl Rect {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn capture_with(
     rect: Rect,
     expected: Option<&[Display]>,
