@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{
-    CaptureProfile, ProjectError, Workspace, capture_profiles, is_id, new_id, storage, timestamp,
+    CaptureProfile, CaptureRegion, ProjectError, Workspace, capture_profiles, is_id, new_id,
+    storage, timestamp,
 };
+use aitsnap_capture_core::Display;
 use serde::{Deserialize, Serialize};
 use std::{ffi::OsStr, io, sync::Arc};
 
 const DIRECTORY: &str = "capture-batches";
-const MAX_FILES: usize = 4_000;
+const LEGACY_MAX_FILES: usize = 4_004;
+const SEGMENTS: &str = "segments";
+const SEGMENT_BATCHES: usize = 128;
+const SEGMENT_MAX_FILES: usize = SEGMENT_BATCHES * 2 + 4;
 const RECORD_BYTES: u64 = 96 * 1024;
 const HISTORY_LIMIT: usize = 20;
-const SCHEMA_VERSION: u8 = 1;
+const SCHEMA_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -36,10 +41,18 @@ struct Intent {
     schema_version: u8,
     id: String,
     requested_at_unix_ms: u64,
-    selected: CaptureProfile,
+    selected: Selection,
     route: CaptureBatchRoute,
     copy_region: Option<usize>,
     context_sha256: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    regions: Vec<CaptureRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displays: Option<Vec<Display>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -101,9 +114,17 @@ pub struct CaptureBatchReceipt {
 }
 
 fn validate_intent(intent: &Intent) -> Result<(), ProjectError> {
-    capture_profiles::validate(&intent.selected)?;
-    if intent.schema_version != SCHEMA_VERSION
-        || !is_id(&intent.id)
+    match (intent.schema_version, &intent.selected.displays) {
+        (1, Some(displays)) => capture_profiles::validate(&CaptureProfile {
+            regions: intent.selected.regions.clone(),
+            displays: displays.clone(),
+        })?,
+        (SCHEMA_VERSION, None) => {
+            capture_profiles::validate_region_geometry(&intent.selected.regions)?
+        }
+        _ => return Err(ProjectError::Invalid("invalid capture batch schema")),
+    }
+    if !is_id(&intent.id)
         || !is_id(&intent.context_sha256)
         || intent.selected.regions.len() > 16
         || intent.selected.regions.iter().any(|region| !region.enabled)
@@ -167,6 +188,73 @@ impl CaptureBatchReceipt {
     }
 }
 
+fn segment(
+    root: &storage::Directory,
+    index: u64,
+    create: bool,
+) -> Result<Arc<storage::Directory>, ProjectError> {
+    root.child(OsStr::new(&format!("{index:016x}")), create)
+}
+
+fn has_segment(root: &storage::Directory, index: u64) -> Result<bool, ProjectError> {
+    match segment(root, index, false) {
+        Ok(_) => Ok(true),
+        Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// Writers under history.lock create dense, append-only segments. Finding the
+// last segment takes logarithmic probes and needs no replaceable index file.
+fn last_segment(root: &storage::Directory) -> Result<u64, ProjectError> {
+    let mut lower = 0u64;
+    let mut upper = 1u64;
+    while has_segment(root, upper)? {
+        lower = upper;
+        if upper == u64::MAX {
+            return Ok(upper);
+        }
+        upper = upper.saturating_mul(2);
+    }
+    while upper - lower > 1 {
+        let middle = lower + (upper - lower) / 2;
+        if has_segment(root, middle)? {
+            lower = middle;
+        } else {
+            upper = middle;
+        }
+    }
+    Ok(lower)
+}
+
+fn intent_id(name: &OsStr) -> Option<&str> {
+    name.to_str()?
+        .strip_suffix("-intent.json")
+        .filter(|id| is_id(id))
+}
+
+fn read_intents(
+    directory: &storage::Directory,
+    max_files: usize,
+) -> Result<Vec<Intent>, ProjectError> {
+    let mut intents = Vec::new();
+    for name in directory.names(max_files)? {
+        let Some(id) = intent_id(&name) else { continue };
+        let intent: Intent = directory.read_json(format!("{id}-intent.json"), RECORD_BYTES)?;
+        if intent.id != id {
+            return Err(ProjectError::Integrity("invalid capture batch identity"));
+        }
+        validate_intent(&intent)?;
+        intents.push(intent);
+    }
+    intents.sort_unstable_by(|a, b| {
+        b.requested_at_unix_ms
+            .cmp(&a.requested_at_unix_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(intents)
+}
+
 impl Workspace {
     /// Record the confirmed plan before capture or publication. A copy-only
     /// plan records geometry and digests without writing an image.
@@ -178,13 +266,17 @@ impl Workspace {
         context: &str,
     ) -> Result<CaptureBatchReceipt, ProjectError> {
         super::check_context(context)?;
+        capture_profiles::validate(&selected)?;
         let requested_at_unix_ms = timestamp()?;
         let id = new_id("modern-capture-batch", requested_at_unix_ms);
         let intent = Intent {
             schema_version: SCHEMA_VERSION,
             id,
             requested_at_unix_ms,
-            selected,
+            selected: Selection {
+                regions: selected.regions,
+                displays: None,
+            },
             route,
             copy_region,
             context_sha256: storage::sha256(context.as_bytes()),
@@ -195,8 +287,20 @@ impl Workspace {
         lease
             .try_lock()
             .map_err(|_| ProjectError::Conflict("capture batch history is busy"))?;
-        if directory.names(MAX_FILES)?.len() >= MAX_FILES - 2 {
-            return Err(ProjectError::Invalid("capture batch history limit reached"));
+        let segments = directory.child(OsStr::new(SEGMENTS), true)?;
+        let current = last_segment(&segments)?.max(1);
+        let mut directory = segment(&segments, current, true)?;
+        let entries = directory.names(SEGMENT_MAX_FILES)?;
+        if entries
+            .iter()
+            .filter(|name| intent_id(name).is_some())
+            .count()
+            >= SEGMENT_BATCHES
+        {
+            let next = current.checked_add(1).ok_or(ProjectError::Invalid(
+                "capture batch segment index exhausted",
+            ))?;
+            directory = segment(&segments, next, true)?;
         }
         directory.publish_json(format!("{}-intent.json", intent.id), &intent)?;
         Ok(CaptureBatchReceipt { directory, intent })
@@ -210,36 +314,42 @@ impl Workspace {
             }
             Err(error) => return Err(error),
         };
+        let segments = match directory.child(OsStr::new(SEGMENTS), false) {
+            Ok(segments) => Some(segments),
+            Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let mut intents = Vec::new();
-        for name in directory.names(MAX_FILES)? {
-            let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix("-intent.json"))
-                .filter(|id| is_id(id))
-            else {
-                continue;
-            };
-            let intent: Intent = directory.read_json(format!("{id}-intent.json"), RECORD_BYTES)?;
-            if intent.id != id {
-                return Err(ProjectError::Integrity("invalid capture batch identity"));
+        if let Some(segments) = segments {
+            let mut index = last_segment(&segments)?;
+            while index != 0 && intents.len() < HISTORY_LIMIT {
+                let current = segment(&segments, index, false)?;
+                intents.extend(
+                    read_intents(&current, SEGMENT_MAX_FILES)?
+                        .into_iter()
+                        .take(HISTORY_LIMIT - intents.len())
+                        .map(|intent| (Arc::clone(&current), intent)),
+                );
+                index -= 1;
             }
-            validate_intent(&intent)?;
-            intents.push(intent);
         }
-        intents.sort_unstable_by(|a, b| {
-            b.requested_at_unix_ms
-                .cmp(&a.requested_at_unix_ms)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        intents.truncate(HISTORY_LIMIT);
+        if intents.len() < HISTORY_LIMIT {
+            intents.extend(
+                read_intents(&directory, LEGACY_MAX_FILES)?
+                    .into_iter()
+                    .take(HISTORY_LIMIT - intents.len())
+                    .map(|intent| (Arc::clone(&directory), intent)),
+            );
+        }
         intents
             .into_iter()
-            .map(|intent| {
+            .map(|(directory, intent)| {
                 let result = directory
                     .read_json::<Completion>(format!("{}-complete.json", intent.id), RECORD_BYTES);
                 let (status, saved, copied) = match result {
                     Ok(result) => {
-                        if result.schema_version != SCHEMA_VERSION || result.id != intent.id {
+                        if result.schema_version != intent.schema_version || result.id != intent.id
+                        {
                             return Err(ProjectError::Integrity(
                                 "invalid capture batch outcome identity",
                             ));
@@ -280,7 +390,7 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::CaptureRegion;
-    use aitsnap_capture_core::{Display, Rect};
+    use aitsnap_capture_core::Rect;
 
     fn selected() -> CaptureProfile {
         let rect = Rect {
@@ -356,10 +466,77 @@ mod tests {
         let intent = std::fs::read_to_string(
             root.path()
                 .join(DIRECTORY)
+                .join(SEGMENTS)
+                .join("0000000000000001")
                 .join(format!("{pending_id}-intent.json")),
         )
         .unwrap();
         assert!(!intent.contains("private fixture"));
+        assert!(!intent.contains("fixture-display"));
+        assert!(!intent.contains("displays"));
+    }
+
+    #[test]
+    fn rolls_to_a_new_segment_without_discarding_legacy_or_previous_records() {
+        let root = tempfile::tempdir().unwrap();
+        let work = Workspace::open(root.path()).unwrap();
+        let history = work.root.child(OsStr::new(DIRECTORY), true).unwrap();
+        let old_id = "a".repeat(64);
+        let profile = selected();
+        history
+            .publish_json(
+                format!("{old_id}-intent.json"),
+                &Intent {
+                    schema_version: 1,
+                    id: old_id.clone(),
+                    requested_at_unix_ms: 1,
+                    selected: Selection {
+                        regions: profile.regions,
+                        displays: Some(profile.displays),
+                    },
+                    route: CaptureBatchRoute::Save,
+                    copy_region: None,
+                    context_sha256: "b".repeat(64),
+                },
+            )
+            .unwrap();
+        history
+            .publish_json(
+                format!("{old_id}-complete.json"),
+                &Completion {
+                    schema_version: 1,
+                    id: old_id.clone(),
+                    outcome: Outcome::Failed,
+                },
+            )
+            .unwrap();
+        assert_eq!(work.recent_capture_batches().unwrap()[0].status, "failed");
+        for _ in 0..SEGMENT_BATCHES {
+            work.begin_capture_batch(selected(), CaptureBatchRoute::Save, None, "")
+                .unwrap()
+                .fail()
+                .unwrap();
+        }
+        let current = work
+            .begin_capture_batch(selected(), CaptureBatchRoute::Copy, Some(0), "")
+            .unwrap();
+        let newest = current.id().to_owned();
+        current.fail().unwrap();
+        let segments = history.child(OsStr::new(SEGMENTS), false).unwrap();
+        assert_eq!(last_segment(&segments).unwrap(), 2);
+        assert_eq!(
+            read_intents(&segment(&segments, 1, false).unwrap(), SEGMENT_MAX_FILES)
+                .unwrap()
+                .len(),
+            SEGMENT_BATCHES
+        );
+        assert_eq!(
+            read_intents(&history, LEGACY_MAX_FILES).unwrap()[0].id,
+            old_id
+        );
+        let recent = work.recent_capture_batches().unwrap();
+        assert_eq!(recent.len(), HISTORY_LIMIT);
+        assert_eq!(recent[0].id, newest);
     }
 
     #[test]

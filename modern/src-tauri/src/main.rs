@@ -231,12 +231,16 @@ fn confirm_clipboard_copy(
     subject: &str,
 ) -> UiResult<()> {
     let dimensions = image.rect();
+    let digest = aitsnap_project_core::word::report_digest(image.rgba());
     let answer = MessageDialog::new()
         .set_parent(window)
         .set_title("确认复制图像")
         .set_description(format!(
-            "将{}（{} × {} 像素）写入本机剪贴板。",
-            subject, dimensions.width, dimensions.height
+            "将{}（{} × {} 像素）写入本机剪贴板。\n图像摘要 {}",
+            subject,
+            dimensions.width,
+            dimensions.height,
+            &digest[..12]
         ))
         .set_buttons(MessageButtons::YesNo)
         .show();
@@ -266,7 +270,7 @@ async fn copy_latest_capture(
             .filter(|capture| capture.id == capture_id)
             .map(|capture| Arc::clone(&capture.frame))
             .ok_or("最新截图已经变化。请刷新后重新确认。")?;
-        confirm_clipboard_copy(&window, &image, "本次截图")
+        confirm_clipboard_copy(&window, &image, &format!("截图 {}", &capture_id[..12]))
     })
     .await
 }
@@ -301,14 +305,30 @@ async fn copy_workspace_image(
                     .workspace
                     .original_rgba(&asset_id)
                     .map_err(|e| e.to_string())?;
-                (asset.width, asset.height, pixels, "所选原图")
+                let label = asset
+                    .context
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let label = label.chars().take(48).collect::<String>();
+                let label = if label.is_empty() { "截图" } else { &label };
+                let subject = format!("原图「{}」 {}", label, &asset.id[..12]);
+                (asset.width, asset.height, pixels, subject)
             }
             ClipboardSource::Scene { scene } => {
                 let pixels = state
                     .workspace
                     .render_scene_rgba(&scene)
                     .map_err(|e| e.to_string())?;
-                (scene.width, scene.height, pixels, "当前场景")
+                let layer_ids = scene
+                    .layers
+                    .iter()
+                    .take(4)
+                    .map(|layer| layer.asset_id.chars().take(12).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let subject = format!("场景（{} 层，原图 {}）", scene.layers.len(), layer_ids);
+                (scene.width, scene.height, pixels, subject)
             }
         };
         // The immutable frame is prepared before consent. No later UI change
@@ -323,7 +343,7 @@ async fn copy_workspace_image(
             pixels,
         )
         .map_err(|error| error.to_string())?;
-        confirm_clipboard_copy(&window, &image, subject)
+        confirm_clipboard_copy(&window, &image, &subject)
     })
     .await
 }

@@ -123,12 +123,6 @@ pub(super) fn validate(profile: &CaptureProfile) -> Result<(), ProjectError> {
             "capture profile display count is invalid",
         ));
     }
-    if !(1..=MAX_REGIONS).contains(&profile.regions.len()) {
-        return Err(ProjectError::Invalid(
-            "capture profile region count is invalid",
-        ));
-    }
-
     let mut displays = Vec::with_capacity(profile.displays.len());
     let mut display_ids = HashSet::new();
     let mut has_primary = false;
@@ -155,8 +149,24 @@ pub(super) fn validate(profile: &CaptureProfile) -> Result<(), ProjectError> {
     }
     displays.sort_unstable_by_key(|edges| edges.left);
 
+    validate_regions(&profile.regions, Some(&displays))
+}
+
+pub(super) fn validate_region_geometry(regions: &[CaptureRegion]) -> Result<(), ProjectError> {
+    validate_regions(regions, None)
+}
+
+fn validate_regions(
+    regions: &[CaptureRegion],
+    displays: Option<&[Edges]>,
+) -> Result<(), ProjectError> {
+    if !(1..=MAX_REGIONS).contains(&regions.len()) {
+        return Err(ProjectError::Invalid(
+            "capture profile region count is invalid",
+        ));
+    }
     let mut region_names = HashSet::new();
-    for region in &profile.regions {
+    for region in regions {
         if !valid_name(&region.name) || !region_names.insert(region.name.trim().to_lowercase()) {
             return Err(ProjectError::Invalid(
                 "capture profile region name is invalid or duplicated",
@@ -170,7 +180,7 @@ pub(super) fn validate(profile: &CaptureProfile) -> Result<(), ProjectError> {
                 "capture profile region exceeds the capture pixel limit",
             ));
         }
-        if !covered(geometry, &displays) {
+        if displays.is_some_and(|layout| !covered(geometry, layout)) {
             return Err(ProjectError::Invalid(
                 "capture profile region is outside its saved display layout",
             ));

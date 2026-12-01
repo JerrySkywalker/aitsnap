@@ -18,11 +18,24 @@ pub(crate) struct SceneOutput {
 }
 
 impl SceneOutput {
-    fn replace(&mut self, png: Vec<u8>) -> UiResult<u32> {
+    fn publish(&mut self, png: Vec<u8>) -> UiResult<u32> {
         self.revision = self.revision.checked_add(1).ok_or("预览窗口版本已用完。")?;
-        let generation = *self.generation.get_or_insert(self.revision);
         self.png = Some(png);
+        Ok(self.revision)
+    }
+
+    fn open(&mut self, png: Vec<u8>) -> UiResult<u32> {
+        let generation = self.publish(png)?;
+        self.generation = Some(generation);
         Ok(generation)
+    }
+
+    fn update(&mut self, generation: u32, png: Vec<u8>) -> UiResult<bool> {
+        if self.generation != Some(generation) {
+            return Ok(false);
+        }
+        self.publish(png)?;
+        Ok(true)
     }
 
     fn clear(&mut self, generation: u32) {
@@ -93,20 +106,26 @@ pub async fn open_scene_output(
             .map_err(|_| "已有截图操作正在进行。")?;
         let png = render(&state, &scene)?;
         if let Some(viewer) = app.get_webview_window(SCENE_OUTPUT) {
-            app.state::<Project>()
-                .scene_output
-                .lock()
-                .map_err(|_| "场景预览不可用。")?
-                .replace(png)?;
+            {
+                let mut output = state.scene_output.lock().map_err(|_| "场景预览不可用。")?;
+                let generation = output.generation.ok_or("场景预览正在关闭。")?;
+                output.update(generation, png)?;
+            }
             viewer.show().map_err(|_| "无法显示场景预览。")?;
             return viewer.set_focus().map_err(|_| "无法激活场景预览。".into());
         }
         let viewer = create_window(&app, &window, SCENE_OUTPUT, "AITSnap 场景预览")?;
-        let generation = state
-            .scene_output
-            .lock()
-            .map_err(|_| "场景预览不可用。")?
-            .replace(png)?;
+        let generation = match state.scene_output.lock() {
+            Ok(mut output) => output.open(png),
+            Err(_) => Err("场景预览不可用。".into()),
+        };
+        let generation = match generation {
+            Ok(generation) => generation,
+            Err(error) => {
+                let _ = viewer.close();
+                return Err(error);
+            }
+        };
         let owner = app.clone();
         viewer.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
@@ -157,11 +176,7 @@ pub async fn update_scene_output(
             .map_err(|_| "已有截图操作正在进行。")?;
         let png = render(&state, &scene)?;
         let mut output = state.scene_output.lock().map_err(|_| "场景预览不可用。")?;
-        if output.generation != Some(generation) {
-            return Ok(false);
-        }
-        output.replace(png)?;
-        Ok(true)
+        output.update(generation, png)
     })
     .await
 }
@@ -190,16 +205,18 @@ mod tests {
     #[test]
     fn frames_are_generation_bound_and_returned_only_when_changed() {
         let mut output = SceneOutput::default();
-        let first = output.replace(vec![1, 2, 3]).unwrap();
+        let first = output.open(vec![1, 2, 3]).unwrap();
         assert_eq!(output.frame(0).unwrap(), vec![1, 0, 0, 0, 1, 2, 3]);
         assert!(output.frame(1).unwrap().is_empty());
-        assert_eq!(output.replace(vec![4, 5]).unwrap(), first);
+        assert!(output.update(first, vec![4, 5]).unwrap());
         assert_eq!(output.frame(1).unwrap(), vec![2, 0, 0, 0, 4, 5]);
-        output.clear(first);
-        assert!(output.frame(0).is_err());
-        let second = output.replace(vec![6]).unwrap();
+        // Destruction and an older render can complete after replacement.
+        let second = output.open(vec![6]).unwrap();
         assert_ne!(first, second);
         output.clear(first);
+        assert!(!output.update(first, vec![7]).unwrap());
         assert_eq!(output.frame(0).unwrap(), vec![3, 0, 0, 0, 6]);
+        output.clear(second);
+        assert!(output.frame(0).is_err());
     }
 }
