@@ -253,14 +253,14 @@ int outcome(HRESULT code) {
     return 4;
 }
 
-using VerifyOutput = int (*)(void*);
+using MaterializeOutput = int (*)(void*,const wchar_t*,unsigned int);
 
 // All document paths are in a private stage. The Rust worker holds both the
 // immutable input and the file confirmed by read-only reopening.
 int report_document(Session& session, int operation, const wchar_t* input, const wchar_t* output,
                     const wchar_t* marker,const wchar_t* fingerprint,const wchar_t* heading,
                     const wchar_t* const* images,const wchar_t* const* captions,int count,int table,
-                    VerifyOutput verify_output,void* verify_context) {
+                    MaterializeOutput materialize_output,void* verify_context) {
         const auto committed=std::wstring(L"COMMITTED:")+fingerprint;
         session.open_read_only(input);
         auto& doc=session.doc;
@@ -308,14 +308,11 @@ int report_document(Session& session, int operation, const wchar_t* input, const
         const auto variable=find_marker(doc,marker);
         variable.put(L"Value",Value(committed.c_str()));
         if (image_count(doc)!=before+count) throw ComFailure{E_FAIL};
-        if (GetFileAttributesW(output)!=INVALID_FILE_ATTRIBUTES || GetLastError()!=ERROR_FILE_NOT_FOUND)
-            throw ComFailure{E_ACCESSDENIED};
-        doc.call(L"SaveAs2",{Value(output),Value(12),Value(false),Value::missing(),Value(false)});
-        if (doc.get(L"Saved").integer()==0 || !equals_path(doc.get(L"FullName").text(),output))
-            throw ComFailure{E_FAIL};
-        // Bind the exact saved file while this Word document is still open.
-        // A sharing conflict is a failed operation, with no post-close retry.
-        if (!verify_output(verify_context)) return 5;
+        // This is the owned Document model before any output path is opened.
+        // Pass the BSTR by reference; Rust bounds, packages and pins its bytes.
+        const auto model=doc.get(L"WordOpenXML");
+        if (model.data.vt!=VT_BSTR || !model.data.bstrVal ||
+            !materialize_output(verify_context,model.data.bstrVal,SysStringLen(model.data.bstrVal))) return 5;
         session.close();
         session.open_read_only(output);
         const auto result=find_marker(session.doc,marker);
@@ -328,7 +325,7 @@ extern "C" int aitsnap_word_document(int operation,const wchar_t* input,const wc
                                     const wchar_t* bootstrap,const wchar_t* owner_job,const wchar_t* nonce,
                                     const wchar_t* marker,const wchar_t* fingerprint,const wchar_t* heading,
                                     const wchar_t* const* images,const wchar_t* const* captions,
-                                    int count,int table,VerifyOutput verify_output,void* verify_context) noexcept {
+                                    int count,int table,MaterializeOutput materialize_output,void* verify_context) noexcept {
     try {
         word_process::SessionGate gate;
         require(gate.acquire());
@@ -342,7 +339,7 @@ extern "C" int aitsnap_word_document(int operation,const wchar_t* input,const wc
         Session session;
         session.initialize(child,document_window,bootstrap);
         const int result=report_document(session,operation,input,output,marker,
-            fingerprint,heading,images,captions,count,table,verify_output,verify_context);
+            fingerprint,heading,images,captions,count,table,materialize_output,verify_context);
         session.finish();
         return child.wait_for_exit(4000) ? result : 5;
     } catch (const ComFailure& failure) {

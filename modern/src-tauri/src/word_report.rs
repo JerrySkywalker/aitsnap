@@ -176,8 +176,15 @@ impl WordAdapter for StaAdapter {
         let publication = held
             .prepare_publication(&document)
             .map_err(|error| before(preflight_file_error(error)))?;
-        prepared.record_output(&digest).map_err(|_| failed)?;
-        if publication.publish_with_outcome().map_err(|_| failed)?
+        if prepared.job.mode == ReportMode::Create {
+            let proof = publication.candidate_proof().map_err(|_| failed)?;
+            prepared
+                .record_create_candidate(&digest, proof)
+                .map_err(|_| failed)?;
+        } else {
+            prepared.record_output(&digest).map_err(|_| failed)?;
+        }
+        if publication.publish_journaled().map_err(|_| failed)?
             == ReportPublicationOutcome::CreateCollision
         {
             return Err(WordMutationFailure::CreateCollision);
@@ -474,9 +481,9 @@ pub async fn report_restore(
         };
         if !confirm(
             &window,
-            "确认恢复 Word 原件",
+            "确认核验 Word 报告",
             format!(
-                "目标：{}。只会在目标名空缺时恢复已核验的原件，或核对已在原处的原件。",
+                "目标：{}。应用会核验未发布的创建候选，或在目标名空缺时恢复已核验的原件。",
                 file_label(&chosen)
             ),
         ) {

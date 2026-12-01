@@ -7,6 +7,8 @@ mod preview;
 #[cfg(windows)]
 mod word_docx;
 #[cfg(windows)]
+mod word_flat_opc;
+#[cfg(windows)]
 mod word_report;
 #[cfg(windows)]
 mod word_stage;

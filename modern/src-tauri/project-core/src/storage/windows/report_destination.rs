@@ -147,8 +147,8 @@ impl Directory {
         &self,
         original: Option<&File>,
         bytes: &[u8],
-    ) -> Result<File, ProjectError> {
-        let mut candidate = self.report_stage()?;
+    ) -> Result<(File, String), ProjectError> {
+        let (mut candidate, name) = self.report_stage()?;
         let prepare = (|| -> Result<(), ProjectError> {
             candidate.write_all(bytes)?;
             candidate.sync_all()?;
@@ -166,7 +166,7 @@ impl Directory {
             discard_stage(&candidate);
             return Err(error);
         }
-        Ok(candidate)
+        Ok((candidate, name))
     }
 
     pub(in crate::storage) fn publish_report_candidate(
@@ -214,21 +214,20 @@ impl Directory {
         rename_new(backup, &self.handle, &units(destination)?)
     }
 
-    fn report_stage(&self) -> Result<File, ProjectError> {
+    fn report_stage(&self) -> Result<(File, String), ProjectError> {
         for _ in 0..16 {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let label: Vec<u16> = format!(".aitsnap-report-stage-{}-{serial}", std::process::id())
-                .encode_utf16()
-                .collect();
+            let name = format!(".aitsnap-report-stage-{}-{serial}", std::process::id());
+            let label: Vec<u16> = name.encode_utf16().collect();
             match open_native(
                 Some(&self.handle),
                 &label,
-                FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | READ_CONTROL,
+                FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | READ_CONTROL,
                 0,
                 FILE_CREATE,
                 FILE_OPEN_REPARSE_POINT,
             ) {
-                Ok(file) => return Ok(file),
+                Ok(file) => return Ok((file, name)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
