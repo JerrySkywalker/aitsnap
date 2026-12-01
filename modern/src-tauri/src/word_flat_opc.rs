@@ -11,12 +11,15 @@ use quick_xml::{
 };
 use std::{
     borrow::Cow,
-    collections::HashSet,
-    io::{Cursor, Write},
+    collections::{BTreeMap, HashMap, HashSet},
+    io::{Cursor, Read, Write},
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const PACKAGE_NAMESPACE: &str = "http://schemas.microsoft.com/office/2006/xmlPackage";
+const TYPES_NAMESPACE: Namespace<'static> =
+    Namespace("http://schemas.openxmlformats.org/package/2006/content-types");
+const MAX_OUTER_NAMESPACES: usize = 64;
 const REL_NAMESPACE: Namespace<'static> =
     Namespace("http://schemas.openxmlformats.org/package/2006/relationships");
 const REL_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
@@ -37,6 +40,7 @@ struct Part<'a> {
 }
 
 type Xml<'a> = Reader<&'a [u8]>;
+type Namespaces = BTreeMap<String, String>;
 
 pub fn materialize(flat: &str, original: &[u8], maximum: usize) -> Result<Vec<u8>, ()> {
     if flat.is_empty() || flat.len() > MAX_FLAT_BYTES || flat.chars().any(|ch| !legal_xml_char(ch))
@@ -47,7 +51,7 @@ pub fn materialize(flat: &str, original: &[u8], maximum: usize) -> Result<Vec<u8
     // Keep offsets on the exact string supplied to Reader.
     let flat = flat.trim_start_matches('\u{feff}');
     let root = package_root(&mut xml)?;
-    let prefix = package_prefix(&root)?;
+    let (prefix, outer_namespaces) = package_scope(&root)?;
     let part_name = format!("{prefix}:part");
     let mut parts = Vec::new();
     let mut names = HashSet::new();
@@ -58,7 +62,7 @@ pub fn materialize(flat: &str, original: &[u8], maximum: usize) -> Result<Vec<u8
                 if parts.len() == MAX_PARTS {
                     return Err(());
                 }
-                let part = parse_part(&mut xml, &part, flat, &prefix)?;
+                let part = parse_part(&mut xml, &part, flat, &prefix, &outer_namespaces)?;
                 if !names.insert(part.name.to_ascii_lowercase()) {
                     return Err(());
                 }
@@ -85,12 +89,16 @@ pub fn materialize(flat: &str, original: &[u8], maximum: usize) -> Result<Vec<u8
     {
         return Err(());
     }
-    preserve_input_parts(original, &names)?;
+    let mut exported_relationships = HashMap::new();
     for part in &parts {
         if part.kind == REL_TYPE {
-            check_relationships(part, &names)?;
+            exported_relationships.insert(
+                part.name.to_ascii_lowercase(),
+                read_relationships(&part.name, &part.contents, &names)?,
+            );
         }
     }
+    preserve_input_parts(original, &parts, &exported_relationships)?;
     let mut output = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     output
@@ -140,26 +148,54 @@ fn package_root<'a>(xml: &mut Xml<'a>) -> Result<BytesStart<'a>, ()> {
     }
 }
 
-fn package_prefix(root: &BytesStart<'_>) -> Result<String, ()> {
+fn package_scope(root: &BytesStart<'_>) -> Result<(String, Namespaces), ()> {
     let name = root.name();
     let prefix = name.as_ref().strip_suffix(":package").ok_or(())?;
     if prefix.is_empty() || prefix.len() > 24 || !prefix.bytes().all(|c| c.is_ascii_alphabetic()) {
         return Err(());
     }
-    let declaration = format!("xmlns:{prefix}");
-    let mut attributes = root.attributes();
-    let attr = attributes.next().ok_or(())?.map_err(|_| ())?;
-    if attr.key.as_ref() != declaration
-        || attr
-            .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|_| ())?
-            .as_ref()
-            != PACKAGE_NAMESPACE
-        || attributes.next().is_some()
-    {
+    let namespaces = wrapper_namespaces(root, Namespaces::new())?;
+    require_package_binding(&namespaces, prefix)?;
+    Ok((prefix.to_string(), namespaces))
+}
+
+fn is_namespace(key: &str) -> bool {
+    key == "xmlns" || key.starts_with("xmlns:")
+}
+
+fn set_namespace(namespaces: &mut Namespaces, key: &str, value: &str) -> Result<(), ()> {
+    if key.len() > 96 || value.len() > 1024 {
         return Err(());
     }
-    Ok(prefix.to_string())
+    namespaces.insert(key.to_owned(), value.to_owned());
+    if namespaces.len() > MAX_OUTER_NAMESPACES {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn wrapper_namespaces(tag: &BytesStart<'_>, mut namespaces: Namespaces) -> Result<Namespaces, ()> {
+    for attr in tag.attributes() {
+        let attr = attr.map_err(|_| ())?;
+        let key = attr.key.as_ref();
+        if !is_namespace(key) {
+            return Err(());
+        }
+        let value = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(|_| ())?;
+        set_namespace(&mut namespaces, key, &value)?;
+    }
+    Ok(namespaces)
+}
+
+fn require_package_binding(namespaces: &Namespaces, prefix: &str) -> Result<(), ()> {
+    (namespaces
+        .get(&format!("xmlns:{prefix}"))
+        .map(String::as_str)
+        == Some(PACKAGE_NAMESPACE))
+    .then_some(())
+    .ok_or(())
 }
 
 fn valid_name(name: &str) -> bool {
@@ -176,7 +212,9 @@ fn parse_part<'a>(
     part: &BytesStart<'_>,
     flat: &'a str,
     prefix: &str,
+    outer_namespaces: &Namespaces,
 ) -> Result<Part<'a>, ()> {
+    let mut namespaces = outer_namespaces.clone();
     let expected = |leaf: &str| format!("{prefix}:{leaf}");
     let mut name = None;
     let mut kind = None;
@@ -187,6 +225,7 @@ fn parse_part<'a>(
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|_| ())?;
         match attribute.key.as_ref() {
+            key if is_namespace(key) => set_namespace(&mut namespaces, key, &value)?,
             key if key == expected("name") => name = value.strip_prefix('/').map(str::to_owned),
             key if key == expected("contentType") => kind = Some(value.into_owned()),
             key if key == expected("compression") && value.as_ref() == "store" => {
@@ -213,9 +252,9 @@ fn parse_part<'a>(
     let Event::Start(data) = significant(xml)? else {
         return Err(());
     };
-    if data.attributes().next().is_some() {
-        return Err(());
-    }
+    require_package_binding(&namespaces, prefix)?;
+    let namespaces = wrapper_namespaces(&data, namespaces)?;
+    require_package_binding(&namespaces, prefix)?;
     let span = xml.read_to_end(data.name()).map_err(|_| ())?;
     let body = flat
         .get(span.start as usize..span.end as usize)
@@ -223,8 +262,9 @@ fn parse_part<'a>(
         .trim();
     let contents = match data.name().as_ref() {
         key if key == expected("xmlData") && kind.ends_with("xml") && compression.is_none() => {
-            check_xml(body)?;
-            Cow::Borrowed(body.as_bytes())
+            let standalone = standalone_xml(body, &namespaces)?;
+            check_xml(std::str::from_utf8(&standalone).map_err(|_| ())?)?;
+            standalone
         }
         key if key == expected("binaryData") && !kind.ends_with("xml") => {
             let compact: Vec<_> = body
@@ -243,6 +283,61 @@ fn parse_part<'a>(
         kind,
         contents,
     })
+}
+
+fn standalone_xml<'a>(body: &'a str, inherited: &Namespaces) -> Result<Cow<'a, [u8]>, ()> {
+    if body.len() > MAX_XML_PART {
+        return Err(());
+    }
+    let mut reader = Reader::from_str(body);
+    loop {
+        let before = reader.buffer_position() as usize;
+        match reader.read_event().map_err(|_| ())? {
+            event @ (Event::Start(_) | Event::Empty(_)) => {
+                let (mut root, empty) = match event {
+                    Event::Start(root) => (root, false),
+                    Event::Empty(root) => (root, true),
+                    _ => unreachable!(),
+                };
+                let after = reader.buffer_position() as usize;
+                let local: HashSet<_> = root
+                    .attributes()
+                    .map(|attr| {
+                        attr.map(|attr| attr.key.as_ref().to_owned())
+                            .map_err(|_| ())
+                    })
+                    .collect::<Result<_, _>>()?;
+                let mut additions = inherited
+                    .iter()
+                    .filter(|(key, _)| !local.contains(*key))
+                    .peekable();
+                if additions.peek().is_none() {
+                    return Ok(Cow::Borrowed(body.as_bytes()));
+                }
+                for (key, value) in additions {
+                    root.push_attribute((key.as_str(), value.as_str()));
+                }
+                let mut writer = Writer::new(Vec::with_capacity(body.len()));
+                writer
+                    .get_mut()
+                    .extend_from_slice(&body.as_bytes()[..before]);
+                writer
+                    .write_event(if empty {
+                        Event::Empty(root)
+                    } else {
+                        Event::Start(root)
+                    })
+                    .map_err(|_| ())?;
+                writer
+                    .get_mut()
+                    .extend_from_slice(&body.as_bytes()[after..]);
+                return Ok(Cow::Owned(writer.into_inner()));
+            }
+            Event::Comment(_) => (),
+            Event::Text(text) if text.xml_content(XmlVersion::Implicit1_0).trim().is_empty() => (),
+            _ => return Err(()),
+        }
+    }
 }
 
 fn legal_xml_char(ch: char) -> bool {
@@ -322,24 +417,199 @@ fn check_xml(body: &str) -> Result<(), ()> {
     }
 }
 
-fn preserve_input_parts(original: &[u8], exported: &HashSet<String>) -> Result<(), ()> {
+type Relationships = HashMap<String, (String, String)>;
+
+fn preserve_input_parts(
+    original: &[u8],
+    exported: &[Part<'_>],
+    exported_relationships: &HashMap<String, Relationships>,
+) -> Result<(), ()> {
     let mut input = ZipArchive::new(Cursor::new(original)).map_err(|_| ())?;
+    let names: HashSet<_> = input.file_names().map(str::to_ascii_lowercase).collect();
+    let parts: HashMap<_, _> = exported
+        .iter()
+        .map(|part| (part.name.to_ascii_lowercase(), part))
+        .collect();
+    let manifest = read_bounded_xml(input.by_name("[Content_Types].xml").map_err(|_| ())?)?;
+    let types = read_content_types(&manifest)?;
     for index in 0..input.len() {
-        let part = input.by_index(index).map_err(|_| ())?;
-        let name = part.name().to_ascii_lowercase();
-        if !part.is_dir() && name != "[content_types].xml" && !exported.contains(&name) {
+        let original_part = input.by_index(index).map_err(|_| ())?;
+        let name = original_part.name().to_ascii_lowercase();
+        if original_part.is_dir() || name == "[content_types].xml" {
+            continue;
+        }
+        let exported_part = parts.get(&name).ok_or(())?;
+        let kind = types.for_part(&name).ok_or(())?;
+        if !kind.eq_ignore_ascii_case(&exported_part.kind) {
             return Err(());
+        }
+        if kind.eq_ignore_ascii_case(REL_TYPE) {
+            let original_name = original_part.name().to_owned();
+            let original_xml = read_bounded_xml(original_part)?;
+            let original_relationships = read_relationships(&original_name, &original_xml, &names)?;
+            let exported_relationships = exported_relationships.get(&name).ok_or(())?;
+            if original_relationships
+                .iter()
+                .any(|(id, relation)| exported_relationships.get(id) != Some(relation))
+            {
+                return Err(());
+            }
+        } else if !kind.to_ascii_lowercase().ends_with("xml") {
+            if original_part.size() != exported_part.contents.len() as u64 {
+                return Err(());
+            }
+            verify_binary(original_part, &exported_part.contents)?;
         }
     }
     Ok(())
 }
 
-fn check_relationships(part: &Part<'_>, names: &HashSet<String>) -> Result<(), ()> {
-    let is_top = part.name == ROOT_RELS;
+fn read_bounded_xml(file: impl Read) -> Result<Vec<u8>, ()> {
+    let mut bytes = Vec::new();
+    file.take(MAX_XML_PART as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    (bytes.len() <= MAX_XML_PART).then_some(bytes).ok_or(())
+}
+
+fn verify_binary(mut original: impl Read, exported: &[u8]) -> Result<(), ()> {
+    let mut buffer = [0; 8192];
+    for chunk in exported.chunks(buffer.len()) {
+        original
+            .read_exact(&mut buffer[..chunk.len()])
+            .map_err(|_| ())?;
+        if buffer[..chunk.len()] != *chunk {
+            return Err(());
+        }
+    }
+    if original.read(&mut buffer[..1]).map_err(|_| ())? != 0 {
+        return Err(());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct ContentTypes {
+    defaults: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+}
+
+impl ContentTypes {
+    fn for_part(&self, part: &str) -> Option<&str> {
+        self.overrides
+            .get(part)
+            .or_else(|| {
+                part.rsplit_once('.')
+                    .and_then(|(_, extension)| self.defaults.get(extension))
+            })
+            .map(String::as_str)
+    }
+}
+
+fn read_content_types(bytes: &[u8]) -> Result<ContentTypes, ()> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| ())?
+        .trim_start_matches('\u{feff}');
+    let mut reader = NsReader::from_str(text);
+    let mut types = ContentTypes::default();
+    let mut in_root = false;
+    let mut closed = false;
+    let mut in_entry = false;
+    loop {
+        let (namespace, token) = reader.read_resolved_event().map_err(|_| ())?;
+        match token {
+            Event::Decl(_) if !in_root => (),
+            Event::Start(root)
+                if !in_root
+                    && namespace == ResolveResult::Bound(TYPES_NAMESPACE)
+                    && root.local_name().as_ref() == "Types" =>
+            {
+                in_root = true
+            }
+            Event::End(end)
+                if in_entry && matches!(end.local_name().as_ref(), "Default" | "Override") =>
+            {
+                in_entry = false
+            }
+            Event::End(end)
+                if in_root && !in_entry && !closed && end.local_name().as_ref() == "Types" =>
+            {
+                closed = true
+            }
+            token @ (Event::Start(_) | Event::Empty(_))
+                if in_root
+                    && !in_entry
+                    && !closed
+                    && namespace == ResolveResult::Bound(TYPES_NAMESPACE) =>
+            {
+                let tag = match token {
+                    Event::Start(tag) => {
+                        in_entry = true;
+                        tag
+                    }
+                    Event::Empty(tag) => tag,
+                    _ => unreachable!(),
+                };
+                let local = tag.local_name();
+                let (key_column, entries) = match local.as_ref() {
+                    "Default" => ("Extension", &mut types.defaults),
+                    "Override" => ("PartName", &mut types.overrides),
+                    _ => return Err(()),
+                };
+                let mut key = None;
+                let mut kind = None;
+                for attr in tag.attributes() {
+                    let attr = attr.map_err(|_| ())?;
+                    let value = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(|_| ())?;
+                    match attr.key.as_ref() {
+                        name if name == key_column => key = Some(value.into_owned()),
+                        "ContentType" => kind = Some(value.into_owned()),
+                        _ => return Err(()),
+                    }
+                }
+                let key = key.ok_or(())?;
+                let key = if key_column == "PartName" {
+                    key.strip_prefix('/')
+                        .filter(|name| valid_name(name))
+                        .ok_or(())?
+                } else {
+                    if key.is_empty()
+                        || key.len() > 24
+                        || !key.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    {
+                        return Err(());
+                    }
+                    &key
+                };
+                let kind = kind
+                    .filter(|kind| !kind.is_empty() && kind.len() <= 160)
+                    .ok_or(())?;
+                if entries.insert(key.to_ascii_lowercase(), kind).is_some() {
+                    return Err(());
+                }
+            }
+            Event::Text(space) if space.xml_content(XmlVersion::Implicit1_0).trim().is_empty() => {
+                ()
+            }
+            Event::Comment(_) => (),
+            Event::Eof if closed => return Ok(types),
+            _ => return Err(()),
+        }
+    }
+}
+
+fn read_relationships(
+    part_name: &str,
+    contents: &[u8],
+    names: &HashSet<String>,
+) -> Result<Relationships, ()> {
+    let is_top = part_name == ROOT_RELS;
     let base = if is_top {
         ""
     } else {
-        let (base, rel_name) = part.name.rsplit_once("_rels/").ok_or(())?;
+        let (base, rel_name) = part_name.rsplit_once("_rels/").ok_or(())?;
         let source = rel_name.strip_suffix(".rels").ok_or(())?;
         if (!base.is_empty() && !base.ends_with('/'))
             || source.contains('/')
@@ -350,16 +620,19 @@ fn check_relationships(part: &Part<'_>, names: &HashSet<String>) -> Result<(), (
         }
         base
     };
-    let text = std::str::from_utf8(&part.contents).map_err(|_| ())?;
+    let text = std::str::from_utf8(contents)
+        .map_err(|_| ())?
+        .trim_start_matches('\u{feff}');
     let mut xml = NsReader::from_str(text);
     let mut seen_root = false;
     let mut closed = false;
     let mut in_relationship = false;
-    let mut ids = HashSet::new();
+    let mut relationships = Relationships::new();
     let mut main = 0;
     loop {
         let (namespace, event) = xml.read_resolved_event().map_err(|_| ())?;
         match event {
+            Event::Decl(_) if !seen_root => (),
             Event::Start(tag)
                 if !seen_root
                     && namespace == ResolveResult::Bound(REL_NAMESPACE)
@@ -422,9 +695,6 @@ fn check_relationships(part: &Part<'_>, names: &HashSet<String>) -> Result<(), (
                 let id = id
                     .filter(|value| !value.is_empty() && value.len() <= 128)
                     .ok_or(())?;
-                if !ids.insert(id) {
-                    return Err(());
-                }
                 let kind = kind
                     .filter(|value| !value.is_empty() && value.len() <= 256)
                     .ok_or(())?;
@@ -448,9 +718,18 @@ fn check_relationships(part: &Part<'_>, names: &HashSet<String>) -> Result<(), (
                     }
                     main += 1;
                 }
+                if relationships
+                    .insert(id, (kind, name.to_ascii_lowercase()))
+                    .is_some()
+                {
+                    return Err(());
+                }
             }
             Event::Text(text) if text.xml_content(XmlVersion::Implicit1_0).trim().is_empty() => (),
-            Event::Eof if seen_root && closed && (!is_top || main == 1) => return Ok(()),
+            Event::Comment(_) => (),
+            Event::Eof if seen_root && closed && (!is_top || main == 1) => {
+                return Ok(relationships);
+            }
             _ => return Err(()),
         }
     }
@@ -485,7 +764,7 @@ fn content_types(parts: &[Part<'_>]) -> Result<Vec<u8>, ()> {
 #[cfg(test)]
 pub(crate) fn flat_fixture(marker_text: &str, include_media: bool) -> String {
     let rels = format!(
-        r#"<Relationships xmlns="{}"><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        r#"<Relationships xmlns="{}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
         REL_NAMESPACE.0
     );
     let main = format!(
@@ -537,6 +816,57 @@ mod tests {
             .read_to_string(&mut manifest)
             .unwrap();
         assert!(manifest.contains(r#"PartName="/word/media/image1.png" ContentType="image/png""#));
+    }
+
+    #[test]
+    fn wrapper_namespaces_survive_and_local_declarations_override_inherited_ones() {
+        let original = super::super::word_docx::blank_docx().unwrap();
+        let flat = flat_fixture("fixture", false)
+            .replace(&format!(r#"xmlns:pkg="{PACKAGE_NAMESPACE}""#),
+                &format!(r#"xmlns:pkg="{PACKAGE_NAMESPACE}" xmlns:outer="urn:outer" xmlns:shadow="urn:package""#))
+            .replace(r#"pkg:name="/word/document.xml""#,
+                r#"pkg:name="/word/document.xml" xmlns:shadow="urn:part""#)
+            .replace("<pkg:xmlData><w:document",
+                r#"<pkg:xmlData xmlns:near="urn:near"><w:document xmlns:shadow="urn:own" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="outer near shadow""#);
+        let output = materialize(&flat, &original, 128 * 1024).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(output)).unwrap();
+        let mut xml = String::new();
+        zip.by_name(MAIN).unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains(r#"xmlns:outer="urn:outer""#));
+        assert!(xml.contains(r#"xmlns:near="urn:near""#));
+        assert!(xml.contains(r#"mc:Ignorable="outer near shadow""#));
+        assert!(xml.contains(r#"xmlns:shadow="urn:own""#));
+        assert!(!xml.contains("urn:part") && !xml.contains("urn:package"));
+        assert_eq!(xml.matches("xmlns:shadow=").count(), 1);
+    }
+
+    #[test]
+    fn name_preservation_cannot_hide_changed_mime_binary_or_relationship_fields() {
+        let seed = super::super::word_docx::blank_docx().unwrap();
+        let flat = flat_fixture("fixture", true);
+        let original = materialize(&flat, &seed, 128 * 1024).unwrap();
+        let relationship = r#"<Relationship Id="r2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"></Relationship>"#;
+        let moved_target = flat.replace(r#"Target="media/image1.png""#, r#"Target="media/alternate.png""#)
+            .replace("</pkg:package>", r#"<pkg:part pkg:name="/word/media/alternate.png" pkg:contentType="image/png"><pkg:binaryData>AAEC/w==</pkg:binaryData></pkg:part></pkg:package>"#);
+        for changed in [
+            flat.replace("AAEC", "AwEC"),
+            flat.replace("image/png", "image/jpeg"),
+            flat.replace(relationship, ""),
+            flat.replace(r#"Id="rId1""#, r#"Id="differentRootId""#),
+            flat.replace(r#"Id="r2""#, r#"Id="r3""#),
+            flat.replace("/relationships/image", "/relationships/other"),
+            moved_target,
+        ] {
+            assert!(materialize(&changed, &original, 128 * 1024).is_err());
+        }
+        let added = flat.replace(
+            relationship,
+            &format!(
+                "{relationship}{}",
+                relationship.replace(r#"Id="r2""#, r#"Id="r3""#)
+            ),
+        );
+        assert!(materialize(&added, &original, 128 * 1024).is_ok());
     }
 
     #[test]
