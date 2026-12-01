@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 
 type Asset = {id:string; context:string};
 type Scene = {width:number; height:number; layers:{assetId:string; x:number; y:number; width:number; height:number}[]};
-type ReportState = 'QUEUED' | 'PREPARED' | 'COMMITTED' | 'UNCERTAIN' | 'CANCELLED' | 'ROLLED_BACK';
+type ReportState = 'QUEUED' | 'PREPARED' | 'COMMITTED' | 'UNCERTAIN' | 'CANCELLED' | 'ROLLED_BACK' | 'NO_WRITE';
 type Mode = 'create' | 'append';
 type Layout = 'inline' | 'table';
 type Source = {kind:'original'; assetId:string; caption:string} | {kind:'composite'; scene:Scene; caption:string};
@@ -14,7 +14,7 @@ type Report = {
   id:string; state:ReportState; fileName:string; itemCount:number; mode:Mode;
   createdAtUnixMs:number; backupName:string|null; archived:boolean;
 };
-const stateText:Record<ReportState,string> = {QUEUED:'排队中', PREPARED:'处理中', COMMITTED:'已保存并核对', UNCERTAIN:'待核对', CANCELLED:'已取消', ROLLED_BACK:'已核验原件或空目标'};
+const stateText:Record<ReportState,string> = {QUEUED:'排队中', PREPARED:'处理中', COMMITTED:'已保存并核对', UNCERTAIN:'待核对', CANCELLED:'已取消', ROLLED_BACK:'已核验原件或空目标', NO_WRITE:'目标冲突，未写入'};
 const errorMessage = (error:unknown) => typeof error === 'string' ? error : '本机 Word 报告操作失败。';
 
 function dailyName() {
@@ -143,7 +143,7 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
             onClick={()=>restore(report)}>核验并恢复原件</button>}
           {report.state==='QUEUED'&&<button type="button" disabled={busy}
             onClick={()=>disposition(report,false)}>取消排队</button>}
-          {!report.archived&&(report.state==='COMMITTED'||report.state==='CANCELLED'||report.state==='ROLLED_BACK')&&
+          {!report.archived&&(report.state==='COMMITTED'||report.state==='CANCELLED'||report.state==='ROLLED_BACK'||report.state==='NO_WRITE')&&
             <button type="button" disabled={busy} onClick={()=>disposition(report,true)}>归档记录</button>}
           {report.archived&&<span>已归档</span>}
         </div>

@@ -24,7 +24,7 @@ const MAX_REPORT_PNG_BYTES: usize = 96 * 1024 * 1024;
 
 #[cfg(windows)]
 pub use crate::storage::report_target::{
-    ReportBinding, ReportDestination, ReportPublication, ReportScratch,
+    ReportBinding, ReportDestination, ReportPublication, ReportPublicationOutcome, ReportScratch,
 };
 
 /// Digest used for the host's staging protocol and durable output proof.
@@ -85,6 +85,7 @@ pub enum ReportState {
     Cancelled,
     Archived,
     RolledBack,
+    NoWrite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +205,7 @@ pub enum WordPreflightFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WordMutationFailure {
     BeforePublication(WordPreflightFailure),
+    CreateCollision,
     Unverified,
 }
 
@@ -322,12 +324,16 @@ impl ReportQueue {
         check_daily_date(date)?;
         let _guard = self.lock()?;
         Ok(self
-            .daily_target_unlocked(date)?
+            .daily_target_unlocked(&self.list_unlocked()?, date, None)?
             .map(|route| (route.first.target, route.mode)))
     }
 
-    fn daily_target_unlocked(&self, date: &str) -> Result<Option<DailyTarget>, ProjectError> {
-        let entries = self.list_unlocked()?;
+    fn daily_target_unlocked(
+        &self,
+        entries: &[ReportStatus],
+        date: &str,
+        executing: Option<&str>,
+    ) -> Result<Option<DailyTarget>, ProjectError> {
         let mut reports = entries
             .iter()
             .filter(|status| status.job.daily_date.as_deref() == Some(date));
@@ -351,7 +357,8 @@ impl ReportQueue {
                         "daily report commit has no output digest",
                     ))?);
                 }
-                ReportState::Cancelled | ReportState::RolledBack => (),
+                ReportState::Cancelled | ReportState::RolledBack | ReportState::NoWrite => (),
+                ReportState::Queued if executing == Some(status.job.id.as_str()) => (),
                 _ => {
                     return Err(ProjectError::Conflict(
                         "settle the previous report for this date before queuing another",
@@ -399,7 +406,7 @@ impl ReportQueue {
         let _guard = self.lock()?;
         let selected = storage::checked_destination(target, "docx")?;
         let route = daily_date
-            .map(|date| self.daily_target_unlocked(date))
+            .map(|date| self.daily_target_unlocked(&self.list_unlocked()?, date, None))
             .transpose()?
             .flatten();
         if let Some(daily) = &route {
@@ -415,12 +422,8 @@ impl ReportQueue {
             storage::report_target::snapshot_for(&selected, mode == ReportMode::Append)?;
         #[cfg(not(windows))]
         let original_target_sha256 = target_snapshot(&selected, mode)?;
-        if let Some(previous) = route.and_then(|daily| daily.predecessor)
-            && original_target_sha256.as_deref() != Some(previous.document_sha256.as_str())
-        {
-            return Err(ProjectError::Conflict(
-                "daily document does not match the last verified report",
-            ));
+        if let Some(daily) = &route {
+            verify_daily_predecessor(daily, original_target_sha256.as_deref())?;
         }
         let created_at_unix_ms = timestamp()?;
         let id = new_id("word-report", created_at_unix_ms);
@@ -508,7 +511,10 @@ impl ReportQueue {
         }
         if !matches!(
             status.state,
-            ReportState::Committed | ReportState::Cancelled | ReportState::RolledBack
+            ReportState::Committed
+                | ReportState::Cancelled
+                | ReportState::RolledBack
+                | ReportState::NoWrite
         ) {
             return Err(ProjectError::Conflict(
                 "only settled Word reports can be archived",
@@ -572,7 +578,18 @@ impl ReportQueue {
         if let Some(selection) = selection {
             let _chosen = selected_target(&job, selection, true)?;
         }
-        for other in self.list_unlocked()? {
+        let entries = self.list_unlocked()?;
+        if let Some(date) = &job.daily_date
+            && let Some(daily) = self.daily_target_unlocked(&entries, date, Some(job_id))?
+        {
+            if daily.mode != job.mode {
+                return Err(ProjectError::Conflict(
+                    "queued daily report mode differs from the current journal",
+                ));
+            }
+            verify_daily_predecessor(&daily, job.original_target_sha256.as_deref())?;
+        }
+        for other in entries {
             if other.state == ReportState::Uncertain
                 && storage::same_local_path(&other.job.target, &job.target)
             {
@@ -610,9 +627,11 @@ impl ReportQueue {
                     Err(WordMutationFailure::Unverified) => Err(ProjectError::Conflict(
                         "Word did not prepare a verifiable result; report remains queued",
                     )),
-                    Ok(_) => Err(ProjectError::Integrity(
-                        "Word publication was reported without a durable intent",
-                    )),
+                    Err(WordMutationFailure::CreateCollision) | Ok(_) => {
+                        Err(ProjectError::Integrity(
+                            "Word publication was reported without a durable intent",
+                        ))
+                    }
                 };
             };
             Some(event.publication_proof.ok_or(ProjectError::Integrity(
@@ -621,6 +640,15 @@ impl ReportQueue {
         } else {
             None
         };
+        if result == Err(WordMutationFailure::CreateCollision) {
+            if proof.is_none() || job.mode != ReportMode::Create {
+                return Err(ProjectError::Integrity(
+                    "Word reported an invalid create collision",
+                ));
+            }
+            self.event(&job, ReportState::NoWrite, None, false)?;
+            return self.read_status(job_id);
+        }
         if let Ok(commit) = result
             && proof.as_ref().is_none_or(|candidate| candidate == &commit)
             && valid_commit(&job, &target, &commit, &marker)
@@ -661,6 +689,10 @@ impl ReportQueue {
         let job = &status.job;
         let target = selected_target(job, selection, false)?;
         let Some(proof) = self.publication_proof(job_id)? else {
+            #[cfg(windows)]
+            if job.binding.is_none() {
+                return Err(legacy_hold());
+            }
             return Ok(status);
         };
         let marker = marker_for(job_id);
@@ -724,30 +756,38 @@ impl ReportQueue {
             ));
         }
         let job = &status.job;
-        let selected = selected_target(job, selection, true)?;
-        let proof = self
-            .publication_proof(job_id)?
-            .ok_or(ProjectError::Conflict(
-                "the previous report has no durable publication intent",
-            ))?;
-        if proof.marker != marker_for(job_id) || !is_id(&proof.document_sha256) {
+        let selected = selected_target(job, selection, false)?;
+        let binding = job.binding.as_ref().ok_or_else(legacy_hold)?;
+        let proof = self.publication_proof(job_id)?;
+        if let Some(proof) = &proof
+            && (proof.marker != marker_for(job_id) || !is_id(&proof.document_sha256))
+        {
             return Err(ProjectError::Integrity(
                 "Word publication intent is invalid",
             ));
         }
-        let binding = job
-            .binding
-            .as_ref()
-            .ok_or(ProjectError::Integrity("Word folder binding missing"))?;
-        if let Some(expected) = &job.original_target_sha256 {
-            let backup = job
-                .backup_name()
-                .ok_or(ProjectError::Integrity("Word backup identity missing"))?;
-            storage::report_target::restore_append(&selected, binding, expected, &backup)?;
-        } else if selected.exists()? {
-            return Err(ProjectError::Conflict(
-                "Word creation target contains an existing file",
-            ));
+        match (job.original_target_sha256.as_deref(), proof) {
+            (Some(expected), Some(_)) => {
+                let backup = job
+                    .backup_name()
+                    .ok_or(ProjectError::Integrity("Word backup identity missing"))?;
+                storage::report_target::restore_append(&selected, binding, expected, &backup)?;
+            }
+            (Some(expected), None) => {
+                // An old record without output proof can settle only if the
+                // explicitly selected original is still exact and present.
+                if !storage::report_target::verify_present_original(&selected, binding, expected)? {
+                    return Err(legacy_hold());
+                }
+            }
+            (None, Some(_)) => {
+                if selected.exists()? {
+                    return Err(ProjectError::Conflict(
+                        "Word creation target contains an existing file",
+                    ));
+                }
+            }
+            (None, None) => return Err(legacy_hold()),
         }
         self.event(job, ReportState::RolledBack, None, false)?;
         self.read_status(job_id)
@@ -955,6 +995,22 @@ impl ReportQueue {
         let cancelled = self.read_event(id, ReportState::Cancelled)?.is_some();
         let archived = self.read_event(id, ReportState::Archived)?.is_some();
         let rolled_back = self.read_event(id, ReportState::RolledBack)?.is_some();
+        let no_write = self.read_event(id, ReportState::NoWrite)?.is_some();
+        if no_write
+            && (job.mode != ReportMode::Create
+                || prepared
+                    .as_ref()
+                    .and_then(|event| event.publication_proof.as_ref())
+                    .is_none()
+                || committed.is_some()
+                || uncertain.is_some()
+                || cancelled
+                || rolled_back)
+        {
+            return Err(ProjectError::Integrity(
+                "Word no-write collision event is inconsistent",
+            ));
+        }
         if let Some(intent) = prepared
             .as_ref()
             .and_then(|event| event.publication_proof.as_ref())
@@ -969,6 +1025,7 @@ impl ReportQueue {
         let (state, commit) = match (prepared, committed, uncertain, cancelled) {
             (None, None, None, false) => (ReportState::Queued, None),
             (None, None, None, true) => (ReportState::Cancelled, None),
+            (Some(_), None, None, false) if no_write => (ReportState::NoWrite, None),
             (Some(_), None, None, false) => (ReportState::Prepared, None),
             (Some(_), Some(event), None, false) if !event.recovered => {
                 (ReportState::Committed, event.commit)
@@ -996,7 +1053,10 @@ impl ReportQueue {
         if archived
             && !matches!(
                 state,
-                ReportState::Committed | ReportState::Cancelled | ReportState::RolledBack
+                ReportState::Committed
+                    | ReportState::Cancelled
+                    | ReportState::RolledBack
+                    | ReportState::NoWrite
             )
         {
             return Err(ProjectError::Integrity(
@@ -1010,6 +1070,24 @@ impl ReportQueue {
             archived,
         })
     }
+}
+
+fn verify_daily_predecessor(route: &DailyTarget, input: Option<&str>) -> Result<(), ProjectError> {
+    if let Some(previous) = &route.predecessor
+        && input != Some(previous.document_sha256.as_str())
+    {
+        return Err(ProjectError::Conflict(
+            "daily document does not match the last verified report",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn legacy_hold() -> ProjectError {
+    ProjectError::Conflict(
+        "Word report requires manual review: historical original identity or publication proof is insufficient",
+    )
 }
 
 fn check_daily_date(date: &str) -> Result<(), ProjectError> {
@@ -1101,6 +1179,7 @@ fn event_name(id: &str, state: ReportState) -> String {
         ReportState::Cancelled => "cancelled",
         ReportState::Archived => "archived",
         ReportState::RolledBack => "restored",
+        ReportState::NoWrite => "no-write",
     };
     format!("{id}.{name}.json")
 }

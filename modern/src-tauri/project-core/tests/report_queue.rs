@@ -791,3 +791,305 @@ fn abandoning_flushed_stage_before_publication_preserves_target_and_cleans_stage
     assert_eq!(fs::read(&target).unwrap(), b"original");
     assert_eq!(queue.status(&job.id).unwrap().state, ReportState::Queued);
 }
+
+#[cfg(windows)]
+struct RacingCreate;
+
+#[cfg(windows)]
+impl WordAdapter for RacingCreate {
+    fn defers_publication(&self) -> bool {
+        true
+    }
+
+    fn preflight(&mut self, _: &ReportJob) -> Result<(), WordPreflightFailure> {
+        Ok(())
+    }
+
+    fn save_and_verify(
+        &mut self,
+        prepared: PreparedReport<'_>,
+    ) -> Result<WordCommit, WordMutationFailure> {
+        use aitsnap_project_core::word::ReportPublicationOutcome;
+        let candidate = b"verified synthetic Word candidate";
+        let publication = prepared
+            .job
+            .reserve_destination()
+            .unwrap()
+            .prepare_publication(candidate)
+            .unwrap();
+        prepared.record_output(&sha256(candidate)).unwrap();
+        let mut competitor = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&prepared.job.target)
+            .unwrap();
+        competitor
+            .write_all(b"independent winning document")
+            .unwrap();
+        competitor.sync_all().unwrap();
+        drop(competitor);
+        assert_eq!(
+            publication.publish_with_outcome().unwrap(),
+            ReportPublicationOutcome::CreateCollision
+        );
+        Err(WordMutationFailure::CreateCollision)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn definitive_create_collision_remains_no_write_across_restart() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(fixture.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[2, 4, 6, 255], "synthetic")
+        .unwrap();
+    let target = fixture.path().join("report.docx");
+    let queue = workspace.report_queue().unwrap();
+    let job = queue
+        .enqueue(&asset.id, &target, ReportMode::Create, "")
+        .unwrap();
+    assert_eq!(
+        queue
+            .execute_selected(&job.id, &target, &mut RacingCreate)
+            .unwrap()
+            .state,
+        ReportState::NoWrite
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"independent winning document");
+    let queue = Workspace::open(fixture.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    assert_eq!(queue.status(&job.id).unwrap().state, ReportState::NoWrite);
+    assert!(
+        !fixture
+            .path()
+            .join("report-queue")
+            .join(format!("{}.uncertain.json", job.id))
+            .exists()
+    );
+    assert!(fs::read_dir(fixture.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aitsnap-report-stage-")
+    }));
+    queue.archive(&job.id).unwrap();
+    // Explicitly moving the fixture's competing document permits a new queue job.
+    fs::rename(&target, fixture.path().join("other.docx")).unwrap();
+    let next = queue
+        .enqueue(&asset.id, &target, ReportMode::Create, "")
+        .unwrap();
+    let mut worker = SyntheticAdapter::at(fixture.path().join("report-queue"));
+    assert_eq!(
+        queue
+            .execute_selected(&next.id, &target, &mut worker)
+            .unwrap()
+            .state,
+        ReportState::Committed
+    );
+    assert_eq!(
+        fs::read(fixture.path().join("other.docx")).unwrap(),
+        b"independent winning document"
+    );
+}
+
+#[cfg(windows)]
+fn old_prepared_record(root: &std::path::Path, job: &ReportJob, keep_identity: bool) {
+    let journal = root.join("report-queue");
+    let queued = journal.join(format!("{}.queued.json", job.id));
+    if !keep_identity {
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&queued).unwrap()).unwrap();
+        record.as_object_mut().unwrap().remove("binding");
+        fs::write(queued, serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+    let old_prepared = serde_json::json!({
+        "jobId": job.id, "state": "PREPARED", "marker": job.marker(), "commit": null,
+    });
+    fs::write(
+        journal.join(format!("{}.prepared.json", job.id)),
+        serde_json::to_vec(&old_prepared).unwrap(),
+    )
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn historic_prepare_settles_only_with_exact_present_original_identity_or_saved_proof() {
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(fixture.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[2, 4, 6, 255], "synthetic")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let original = b"synthetic known original";
+    let bound_path = fixture.path().join("bound.docx");
+    fs::write(&bound_path, original).unwrap();
+    let bound = queue
+        .enqueue(&asset.id, &bound_path, ReportMode::Append, "")
+        .unwrap();
+    old_prepared_record(fixture.path(), &bound, true);
+
+    let unknown_path = fixture.path().join("unbound.docx");
+    fs::write(&unknown_path, original).unwrap();
+    let unknown = queue
+        .enqueue(&asset.id, &unknown_path, ReportMode::Append, "")
+        .unwrap();
+    old_prepared_record(fixture.path(), &unknown, false);
+
+    let saved_path = fixture.path().join("saved.docx");
+    let saved = queue
+        .enqueue(&asset.id, &saved_path, ReportMode::Create, "")
+        .unwrap();
+    old_prepared_record(fixture.path(), &saved, false);
+    let bytes = format!("fixture committed marker {}", saved.marker()).into_bytes();
+    fs::write(&saved_path, &bytes).unwrap();
+    let saved_proof = WordCommit {
+        marker: saved.marker(),
+        document_sha256: sha256(&bytes),
+    };
+    fs::write(
+        fixture
+            .path()
+            .join("report-queue")
+            .join(format!("{}.output.json", saved.id)),
+        serde_json::to_vec(&saved_proof).unwrap(),
+    )
+    .unwrap();
+
+    let queue = Workspace::open(fixture.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    let original_path = fixture.path().join("temporarily-held.docx");
+    fs::rename(&bound_path, &original_path).unwrap();
+    fs::write(&bound_path, original).unwrap();
+    assert!(queue.restore_original(&bound.id, &bound_path).is_err());
+    fs::rename(
+        &bound_path,
+        fixture.path().join("same-bytes-replacement.docx"),
+    )
+    .unwrap();
+    fs::rename(&original_path, &bound_path).unwrap();
+    assert_eq!(
+        queue
+            .restore_original(&bound.id, &bound_path)
+            .unwrap()
+            .state,
+        ReportState::RolledBack
+    );
+    assert_eq!(fs::read(&bound_path).unwrap(), original);
+
+    let mut inspector = RecoveringAdapter {
+        save_calls: 0,
+        inspections: 0,
+        image_digests: vec![],
+    };
+    let unknown_failure = queue
+        .restore_original(&unknown.id, &unknown_path)
+        .unwrap_err();
+    assert!(unknown_failure.to_string().contains("manual review"));
+    assert!(
+        queue
+            .resolve(&unknown.id, &unknown_path, &mut inspector)
+            .is_err()
+    );
+    assert_eq!(
+        queue.status(&unknown.id).unwrap().state,
+        ReportState::Uncertain
+    );
+    assert_eq!(fs::read(&unknown_path).unwrap(), original);
+    assert_eq!(inspector.inspections, 0);
+
+    assert_eq!(
+        queue
+            .resolve(&saved.id, &saved_path, &mut inspector)
+            .unwrap()
+            .commit,
+        Some(saved_proof)
+    );
+    assert_eq!(inspector.inspections, 1);
+    assert_eq!(inspector.save_calls, 0);
+}
+
+#[test]
+fn executing_historical_daily_append_rechecks_current_head_before_preflight() {
+    use aitsnap_project_core::word::{ReportInput, ReportLayout};
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(fixture.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[2, 4, 6, 255], "synthetic")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let target = fixture.path().join("daily.docx");
+    let input = [ReportInput::Original {
+        asset_id: asset.id.clone(),
+        caption: "".into(),
+    }];
+    let date = "2026-12-01";
+    let first = queue
+        .enqueue_daily_items(
+            &input,
+            &target,
+            ReportMode::Create,
+            ReportLayout::Inline,
+            "",
+            date,
+        )
+        .unwrap();
+    let mut initial = SyntheticAdapter::at(fixture.path().join("report-queue"));
+    assert_eq!(
+        queue
+            .execute_selected(&first.id, &target, &mut initial)
+            .unwrap()
+            .state,
+        ReportState::Committed
+    );
+    let expected = fs::read(&target).unwrap();
+    let older = b"restored stale earlier copy";
+    fs::write(&target, older).unwrap();
+    let stale = queue
+        .enqueue(&asset.id, &target, ReportMode::Append, "")
+        .unwrap();
+    // Simulate the older journal schema's accepted daily entry against the stale bytes.
+    let queued = fixture
+        .path()
+        .join("report-queue")
+        .join(format!("{}.queued.json", stale.id));
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&queued).unwrap()).unwrap();
+    record["dailyDate"] = serde_json::Value::String(date.to_owned());
+    fs::write(&queued, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let mut must_not_dispatch = SyntheticAdapter::at(fixture.path().join("report-queue"));
+    must_not_dispatch.busy = true;
+    let rejection = queue
+        .execute_selected(&stale.id, &target, &mut must_not_dispatch)
+        .unwrap_err();
+    assert!(rejection.to_string().contains("last verified report"));
+    assert_eq!(must_not_dispatch.calls, 0);
+    assert_eq!(queue.status(&stale.id).unwrap().state, ReportState::Queued);
+    assert_eq!(fs::read(&target).unwrap(), older);
+    queue.cancel(&stale.id).unwrap();
+    fs::write(&target, expected).unwrap();
+    let current = queue
+        .enqueue_daily_items(
+            &input,
+            &target,
+            ReportMode::Append,
+            ReportLayout::Inline,
+            "",
+            date,
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .execute_selected(&current.id, &target, &mut initial)
+            .unwrap()
+            .state,
+        ReportState::Committed
+    );
+}

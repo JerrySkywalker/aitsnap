@@ -287,7 +287,10 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
     };
     // All inputs are terminated UTF-16, including every pointer in the
     // matched count-bounded arrays. The buffers and pinned media outlive COM.
-    let mut proof = OutputVerification { stage, held: None };
+    let mut proof = OutputVerification {
+        stage,
+        output: None,
+    };
     let status = unsafe {
         aitsnap_word_document(
             operation,
@@ -321,17 +324,34 @@ fn execute(stage: &ReportScratch, request: &Request) -> (Outcome, Option<String>
     if request.operation != Operation::Publish {
         return (Outcome::Complete, Some(request.document_sha256.clone()));
     }
-    match proof.held.as_ref() {
-        Some((_, digest)) if digest != &request.document_sha256 => {
-            (Outcome::Complete, Some(digest.clone()))
-        }
-        _ => (Outcome::Unverified, None),
+    if let Some(digest) = proof.confirm_readback()
+        && digest != request.document_sha256
+    {
+        return (Outcome::Complete, Some(digest));
     }
+    (Outcome::Unverified, None)
 }
 
 struct OutputVerification<'a> {
     stage: &'a ReportScratch,
-    held: Option<(File, String)>,
+    output: Option<BoundOutput>,
+}
+
+struct BoundOutput {
+    file: File,
+    identity: [u64; 3],
+    digest: String,
+}
+
+impl OutputVerification<'_> {
+    fn confirm_readback(&self) -> Option<String> {
+        let bound = self.output.as_ref()?;
+        let named = self.stage.pin_read_only(OUTPUT_DOCUMENT).ok()?;
+        let identity = ReportScratch::file_identity(&named).ok()?;
+        let bytes = ReportScratch::read_pinned(&bound.file, DOCUMENT_BYTES).ok()?;
+        (identity == bound.identity && report_digest(&bytes) == bound.digest)
+            .then(|| bound.digest.clone())
+    }
 }
 
 extern "C" fn lock_output_for_readback(context: *mut c_void) -> i32 {
@@ -340,10 +360,15 @@ extern "C" fn lock_output_for_readback(context: *mut c_void) -> i32 {
     let Some(verification) = (unsafe { context.cast::<OutputVerification<'_>>().as_mut() }) else {
         return 0;
     };
-    if verification.held.is_some() {
+    if verification.output.is_some() {
         return 0;
     }
+    // This pin is acquired before Word releases the saved document. A
+    // live writer, deleter or writable mapping makes the strict open fail.
     let Ok(file) = verification.stage.pin_read_only(OUTPUT_DOCUMENT) else {
+        return 0;
+    };
+    let Ok(identity) = ReportScratch::file_identity(&file) else {
         return 0;
     };
     let Ok(bytes) = ReportScratch::read_pinned(&file, DOCUMENT_BYTES) else {
@@ -352,7 +377,11 @@ extern "C" fn lock_output_for_readback(context: *mut c_void) -> i32 {
     if super::word_docx::restricted_docx(&bytes).is_err() {
         return 0;
     }
-    verification.held = Some((file, report_digest(&bytes)));
+    verification.output = Some(BoundOutput {
+        file,
+        identity,
+        digest: report_digest(&bytes),
+    });
     1
 }
 
@@ -622,12 +651,24 @@ mod tests {
         );
         let mut proof = OutputVerification {
             stage: &staged,
-            held: None,
+            output: None,
         };
         let raw = (&mut proof as *mut OutputVerification<'_>).cast();
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let incompatible = std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&output)
+            .unwrap();
+        assert_eq!(lock_output_for_readback(raw), 0);
+        assert!(proof.confirm_readback().is_none());
+        drop(incompatible);
         assert_eq!(lock_output_for_readback(raw), 1);
         assert!(std::fs::rename(&output, stage.path().join("substitute-output.docx")).is_err());
-        assert_eq!(proof.held.as_ref().unwrap().1, report_digest(&bytes));
+        assert_eq!(proof.confirm_readback().unwrap(), report_digest(&bytes));
     }
 
     #[test]

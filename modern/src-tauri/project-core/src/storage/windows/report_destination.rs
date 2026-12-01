@@ -4,6 +4,7 @@
 //! Keep the original handle exclusive until the update is no longer reversible.
 
 use super::*;
+use crate::storage::report_target::ReportPublicationOutcome;
 use windows_sys::Win32::{
     Security::{
         DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, GetKernelObjectSecurity,
@@ -173,11 +174,17 @@ impl Directory {
         name: &OsStr,
         append: Option<(&OsStr, &File)>,
         candidate: &File,
-    ) -> Result<(), ProjectError> {
+    ) -> Result<ReportPublicationOutcome, ProjectError> {
         validate_component(name)?;
         let destination = units(name)?;
         let Some((backup, original)) = append else {
-            return rename_new(candidate, &self.handle, &destination);
+            return match rename_new_io(candidate, &self.handle, &destination) {
+                Ok(()) => Ok(ReportPublicationOutcome::Published),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    Ok(ReportPublicationOutcome::CreateCollision)
+                }
+                Err(error) => Err(error.into()),
+            };
         };
         validate_component(backup)?;
         // The durable journal intent precedes these non-overwriting renames.
@@ -191,7 +198,7 @@ impl Directory {
             }
             return Err(error);
         }
-        Ok(())
+        Ok(ReportPublicationOutcome::Published)
     }
 
     pub(in crate::storage) fn discard_report_candidate(&self, candidate: &File) {

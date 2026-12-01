@@ -313,8 +313,10 @@ int report_document(Session& session, int operation, const wchar_t* input, const
         doc.call(L"SaveAs2",{Value(output),Value(12),Value(false),Value::missing(),Value(false)});
         if (doc.get(L"Saved").integer()==0 || !equals_path(doc.get(L"FullName").text(),output))
             throw ComFailure{E_FAIL};
-        session.close();
+        // Bind the exact saved file while this Word document is still open.
+        // A sharing conflict is a failed operation, with no post-close retry.
         if (!verify_output(verify_context)) return 5;
+        session.close();
         session.open_read_only(output);
         const auto result=find_marker(session.doc,marker);
         return result && result.get(L"Value").text()==committed &&

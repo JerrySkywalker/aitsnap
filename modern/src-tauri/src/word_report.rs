@@ -10,8 +10,8 @@ use aitsnap_project_core::{
     ProjectError,
     word::{
         PreparedImage, PreparedReport, ReportInput, ReportJob, ReportLayout, ReportMode,
-        ReportQueue, ReportScratch, ReportState, ReportStatus, WordAdapter, WordCommit,
-        WordMutationFailure, WordPreflightFailure, report_digest,
+        ReportPublicationOutcome, ReportQueue, ReportScratch, ReportState, ReportStatus,
+        WordAdapter, WordCommit, WordMutationFailure, WordPreflightFailure, report_digest,
     },
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
@@ -177,7 +177,11 @@ impl WordAdapter for StaAdapter {
             .prepare_publication(&document)
             .map_err(|error| before(preflight_file_error(error)))?;
         prepared.record_output(&digest).map_err(|_| failed)?;
-        publication.publish().map_err(|_| failed)?;
+        if publication.publish_with_outcome().map_err(|_| failed)?
+            == ReportPublicationOutcome::CreateCollision
+        {
+            return Err(WordMutationFailure::CreateCollision);
+        }
         Ok(WordCommit {
             marker: prepared.marker.into(),
             document_sha256: digest,

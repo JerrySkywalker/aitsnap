@@ -455,6 +455,16 @@ struct RenameInfo {
 }
 
 fn rename_new(file: &File, directory: &File, name: &[u16]) -> Result<(), ProjectError> {
+    rename_new_io(file, directory, name).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            ProjectError::Conflict("output already exists")
+        } else {
+            error.into()
+        }
+    })
+}
+
+fn rename_new_io(file: &File, directory: &File, name: &[u16]) -> io::Result<()> {
     let mut information = RenameInfo {
         flags: 0,
         root: directory.as_raw_handle(),
@@ -477,11 +487,7 @@ fn rename_new(file: &File, directory: &File, name: &[u16]) -> Result<(), Project
     if result >= 0 {
         return Ok(());
     }
-    let error = nt_error(result);
-    if error.kind() == io::ErrorKind::AlreadyExists {
-        return Err(ProjectError::Conflict("output already exists"));
-    }
-    Err(error.into())
+    Err(nt_error(result))
 }
 
 fn discard_stage(file: &File) {

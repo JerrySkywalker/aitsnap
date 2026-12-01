@@ -38,8 +38,23 @@ pub struct ReportPublication {
     candidate: Option<File>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportPublicationOutcome {
+    Published,
+    CreateCollision,
+}
+
 impl ReportPublication {
-    pub fn publish(mut self) -> Result<(), ProjectError> {
+    pub fn publish(self) -> Result<(), ProjectError> {
+        match self.publish_with_outcome()? {
+            ReportPublicationOutcome::Published => Ok(()),
+            ReportPublicationOutcome::CreateCollision => {
+                Err(ProjectError::Conflict("output already exists"))
+            }
+        }
+    }
+
+    pub fn publish_with_outcome(mut self) -> Result<ReportPublicationOutcome, ProjectError> {
         let candidate = self.candidate.as_ref().ok_or(ProjectError::Integrity(
             "Word publication candidate is missing",
         ))?;
@@ -48,13 +63,15 @@ impl ReportPublication {
             .original
             .as_ref()
             .map(|entry| (entry.backup.as_os_str(), &entry.file));
-        self.target.selected.directory.publish_report_candidate(
+        let outcome = self.target.selected.directory.publish_report_candidate(
             &self.target.selected.name,
             original,
             candidate,
         )?;
-        drop(self.candidate.take());
-        Ok(())
+        if outcome == ReportPublicationOutcome::Published {
+            drop(self.candidate.take());
+        }
+        Ok(outcome)
     }
 }
 
@@ -175,15 +192,9 @@ pub(crate) fn restore_append(
     expected: &str,
     backup: &str,
 ) -> Result<(), ProjectError> {
-    use super::platform::report_destination::{identity, plain_data_stream};
-    let matches = |file: &File| -> Result<bool, ProjectError> {
-        plain_data_stream(file)?;
-        Ok(Some(identity(file)?) == binding.original && sha256(&read(file)?) == expected)
-    };
-
     match selected.directory.open_file(&selected.name) {
         Ok(current) => {
-            if matches(&current)? {
+            if same_original(&current, binding, expected)? {
                 return Ok(());
             }
             return Err(ProjectError::Conflict(
@@ -196,7 +207,7 @@ pub(crate) fn restore_append(
     let held = selected
         .directory
         .reserve_report_append(OsStr::new(backup))?;
-    if !matches(&held)? {
+    if !same_original(&held, binding, expected)? {
         return Err(ProjectError::Conflict(
             "Word backup identity or content changed",
         ));
@@ -204,6 +215,28 @@ pub(crate) fn restore_append(
     selected
         .directory
         .restore_report_backup(&held, &selected.name)
+}
+
+pub(crate) fn verify_present_original(
+    selected: &Destination,
+    binding: &ReportBinding,
+    expected: &str,
+) -> Result<bool, ProjectError> {
+    match selected.directory.open_file(&selected.name) {
+        Ok(held) => same_original(&held, binding, expected),
+        Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn same_original(
+    file: &File,
+    binding: &ReportBinding,
+    expected: &str,
+) -> Result<bool, ProjectError> {
+    use super::platform::report_destination::{identity, plain_data_stream};
+    plain_data_stream(file)?;
+    Ok(Some(identity(file)?) == binding.original && sha256(&read(file)?) == expected)
 }
 
 pub(crate) fn inspect_candidate(selected: &Destination) -> Result<Vec<u8>, ProjectError> {
@@ -251,6 +284,11 @@ impl ReportScratch {
 
     pub fn pin_read_only(&self, name: &str) -> Result<File, ProjectError> {
         self.directory.open_file(OsStr::new(name))
+    }
+
+    /// Identify the exact local file held open by the caller.
+    pub fn file_identity(file: &File) -> Result<[u64; 3], ProjectError> {
+        super::platform::report_destination::identity(file)
     }
 
     /// Read the same kept-open handle that excludes write, deletion and rename.
