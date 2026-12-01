@@ -722,7 +722,7 @@ mod native {
             use std::{
                 io::{BufRead, BufReader, Write},
                 os::windows::process::CommandExt,
-                process::{self, Command, Stdio},
+                process::{self, Command as ChildCommand, Stdio},
                 time::Instant,
             };
             use windows_sys::Win32::{
@@ -795,7 +795,7 @@ mod native {
             eprintln!("owned WM_HOTKEY dispatch acknowledged");
 
             let mut child = ChildGuard(
-                Command::new(std::env::current_exe().unwrap())
+                ChildCommand::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
                         TEST_NAME,
