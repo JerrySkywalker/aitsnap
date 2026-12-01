@@ -20,6 +20,8 @@ Legacy paths, report jobs and hotkeys are retained as data. The importer grants 
 
 Open the new workspace with aitsnap-modern --workspace-dir. In the capture pane open **迁移已归档的旧设置** and select an archived settings file. Preview the source SHA-256 and each proposed change before selecting and confirming the values to apply. Modern rechecks the archive digest and the saved preferences revision after confirmation.
 
+The capture context review shows the state of testId, device, station, operator and sequence. The current workbench's editable capture context accepts the named JSON shown in the preview after a separate native confirmation. The legacy sequence stays metadata and does not seed a capture counter. The confirmation rereads the same archive. The workbench preserves any draft edited while confirmation was open. Empty and missing values remain visible in the review. Unsupported types, unsafe characters, or an oversized combination leave the group in the archive. This selection applies only to the current workbench draft for manual or batch capture, with no automatic capture or saved startup default.
+
 | Legacy field | Modern operation |
 | --- | --- |
 | startInTray | Apply the startup visibility preference. Current tray availability still governs whether the next startup can hide the workbench. |
@@ -43,6 +45,8 @@ The importer stages a new workspace on the selected local volume. Existing desti
 ### 应用已归档的旧设置
 
 使用显式工作区打开 Modern 后，在截图区域展开「迁移已归档的旧设置」，选择并预览归档。可单独核对并应用启动显示和手动预览的 1、2 或 5 帧/秒。点击应用后还需原生确认。只有旧显示器标识与物理边界均匹配当前布局时，才能将所选采集配置保存为新版本，之后可在多区域采集中另行载入。旧路径、文件命名、热键、剪贴板来源、自动预览、外观、场景选取及 Word 路由均保存在原始归档。
+
+「截图上下文草稿」分别核对 testId、device、station、operator 和 sequence，显示缺失、为空或无法转换的字段。经单独原生确认后，核对过的具名 JSON 可填入工作台现有的可编辑截图上下文字段。如果确认期间修改了当前草稿，其内容会保留。旧 sequence 仅作为元数据，组合过长或含不支持的值时整组留在归档。使用草稿仍需另行发起手动截图或多区域采集。
 
 若需恢复上次迁移前的启动显示或预览速度，先点「核对上次设置迁移」，查看值和来源，再通过原生确认撤回。相关字段已改动时需保留现有设置。撤回只写入一次新设置修订，其他偏好和独立保存的采集配置仍可正常使用。
 

@@ -10,11 +10,20 @@ type Profile = {index: number; name: string; regions: Region[]};
 type PreferenceChange<T> = {before: T; after: T; beforeSource: Source | null; afterSource: Source};
 type Rollback = {startup: PreferenceChange<boolean> | null; previewRate: PreferenceChange<number> | null};
 type RollbackReview = {revision: string; rollback: Rollback | null};
+const describeContextField = {
+  missing: '归档中没有此字段',
+  empty: '归档值为空',
+  ready: '可读取',
+  unsupported: '值无法转换',
+  tooLong: '超出草稿长度限制',
+};
+type ContextField = {name: string; state: keyof typeof describeContextField};
 type Review = {
   archived: {
     source: Source;
     startInTray: boolean | null;
     previewFps: number | null;
+    captureContext: {text: string | null; fields: ContextField[]};
     profiles: Profile[];
     archivedOnly: string[];
   };
@@ -25,8 +34,9 @@ type Review = {
 
 const describeStartup = (enabled: boolean) => enabled ? '进入通知区域' : '显示工作台';
 
-export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfileSaved}: {
+export function LegacySettingsMigration({disabled, beginContextReview, onPreferencesApplied, onProfileSaved}: {
   disabled: boolean;
+  beginContextReview: () => (text: string) => boolean;
   onPreferencesApplied: (revision: string, startup: boolean | undefined) => Promise<void>;
   onProfileSaved: () => void;
 }) {
@@ -86,6 +96,26 @@ export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfi
     setRollbackReview(null);
     setNotice('已迁移所选偏好。');
     await onPreferencesApplied(revision, startup ? review.archived.startInTray ?? undefined : undefined);
+  });
+
+  const fillContext = () => void run(async () => {
+    if (!review?.archived.captureContext.text) return;
+    const replaceReviewedDraft = beginContextReview();
+    const reviewedDraft = review.archived.captureContext.text;
+    const approved = await invoke<string | null>('review_legacy_capture_context', {
+      source: review.archived.source, expectedDraft: reviewedDraft,
+    });
+    if (approved === null) {
+      setNotice('已取消填入截图上下文。');
+      return;
+    }
+    if (approved !== reviewedDraft) {
+      setNotice('截图上下文预览已更新。请重新核对归档。');
+      return;
+    }
+    setNotice(replaceReviewedDraft(approved)
+      ? '已填入截图上下文草稿。'
+      : '核对期间已编辑当前草稿。请重新确认。');
   });
 
   const previewRollback = () => void run(async () => {
@@ -151,6 +181,18 @@ export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfi
         {review.archived.startInTray === null && review.archived.previewFps === null &&
           <p>此归档没有可直接应用的启动或预览速度设置。</p>}
         <button type="button" disabled={!startup && !previewRate} onClick={apply}>应用所选偏好</button>
+      </fieldset>
+      <fieldset disabled={busy}>
+        <legend>截图上下文草稿</legend>
+        <ul>
+          {review.archived.captureContext.fields.map(field => <li key={field.name}>
+            <code>{field.name}</code> · {describeContextField[field.state]}
+          </li>)}
+        </ul>
+        {review.archived.captureContext.text ? <>
+          <p><code>{review.archived.captureContext.text}</code></p>
+          <button type="button" onClick={fillContext}>填入截图上下文草稿</button>
+        </> : <p>此归档没有可填入的完整上下文草稿。</p>}
       </fieldset>
       <label>旧采集配置<select value={profileIndex} disabled={busy} onChange={event => setProfileIndex(event.target.value)}>
         <option value="">选择一个配置</option>

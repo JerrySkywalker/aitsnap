@@ -132,6 +132,47 @@ pub async fn preview_legacy_settings(
 }
 
 #[tauri::command]
+pub async fn review_legacy_capture_context(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: LegacySettingsSource,
+    expected_draft: String,
+) -> UiResult<Option<String>> {
+    owned(&window)?;
+    background(move || {
+        let project = app.state::<Project>();
+        let read_draft = || {
+            project
+                .workspace
+                .preview_legacy_settings(&source)
+                .map_err(|error| error.to_string())?
+                .capture_context
+                .text
+                .ok_or_else(|| "此归档的上下文不能填入截图草稿。".to_owned())
+        };
+        let draft = read_draft()?;
+        if draft != expected_draft {
+            return Err("截图上下文预览已更新。请重新核对归档。".into());
+        }
+        if !confirm(
+            &window,
+            "确认填入截图上下文",
+            format!(
+                "{}（schema {}）\nSHA-256 {}\n\n替换当前工作台的截图上下文草稿：\n{}",
+                source.archive, source.schema_version, source.sha256, draft,
+            ),
+        ) {
+            return Ok(None);
+        }
+        if read_draft()? != draft {
+            return Err("截图上下文预览已更新。请重新核对归档。".into());
+        }
+        Ok(Some(draft))
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn apply_legacy_preferences(
     app: AppHandle,
     window: WebviewWindow,

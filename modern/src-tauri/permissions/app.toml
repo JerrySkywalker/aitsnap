@@ -6,6 +6,7 @@ commands.allow = [
   "legacy_settings_sources",
   "preview_legacy_settings",
   "apply_legacy_preferences",
+  "review_legacy_capture_context",
   "save_legacy_capture_profile",
   "preview_legacy_rollback",
   "rollback_legacy_preferences",

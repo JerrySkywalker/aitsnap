@@ -104,6 +104,19 @@ function App() {
   const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,preferredPreviewFps:2,clipboardCaptureId:null});
   const [region,setRegion]=useState<Rect>(initialRect);
   const [context,setContext]=useState('');
+  const contextEdit = useRef(0);
+  const editContext = (text:string) => {
+    contextEdit.current += 1;
+    setContext(text);
+  };
+  const beginContextReview = () => {
+    const reviewedEdit = contextEdit.current;
+    return (text:string) => {
+      if (contextEdit.current !== reviewedEdit) return false;
+      editContext(text);
+      return true;
+    };
+  };
   const [assets,setAssets]=useState<Asset[]>([]);
   const [selected,setSelected]=useState('');
   const [history, setHistory] = useState<History>({
@@ -269,13 +282,14 @@ function App() {
             {index+1} · {display.bounds.width} × {display.bounds.height}{display.primary?' · 主屏':''}
           </button>)}</div>
         <NumericRect value={region} change={chooseRegion} disabled={busy||regionEpoch!==options.layoutEpoch}/>
-        <label>上下文（可选）<input maxLength={256} value={context} onChange={event=>setContext(event.target.value)}/></label>
+        <label>上下文（可选）<input maxLength={256} value={context} onChange={event=>editContext(event.target.value)}/></label>
         <button type="button" className="primary" disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch||region.width<1||region.height<1}
           onClick={capture}>截取所选区域</button>
         <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
         <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}/>
-        <LegacySettingsMigration disabled={busy} onPreferencesApplied={async (revision, startup)=>{
+        <LegacySettingsMigration disabled={busy} beginContextReview={beginContextReview}
+          onPreferencesApplied={async (revision, startup)=>{
           if (startup !== undefined) setLegacyStartup({revision, value:startup});
           await refresh(false);
         }} onProfileSaved={()=>setImportedProfileCount(value=>value+1)}/>

@@ -17,8 +17,37 @@ pub struct LegacySettingsPreview {
     pub source: LegacySettingsSource,
     pub start_in_tray: Option<bool>,
     pub preview_fps: Option<u8>,
+    pub capture_context: LegacyCaptureContextPreview,
     pub profiles: Vec<LegacyProfilePreview>,
     pub archived_only: Vec<String>,
+}
+
+const CONTEXT_FIELDS: [&str; 5] = ["testId", "device", "station", "operator", "sequence"];
+const MAX_CONTEXT_DRAFT_UNITS: usize = 256;
+const MAX_EXACT_LEGACY_SEQUENCE: u64 = (1 << 53) - 1;
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyCaptureContextPreview {
+    pub text: Option<String>,
+    pub fields: Vec<LegacyContextField>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyContextField {
+    name: &'static str,
+    state: LegacyContextState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum LegacyContextState {
+    Missing,
+    Empty,
+    Ready,
+    Unsupported,
+    TooLong,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -161,12 +190,20 @@ fn project(
         .and_then(Value::as_u64)
         .filter(|rate| matches!(*rate, 1 | 2 | 5))
         .map(|rate| rate as u8);
+    let capture_context = project_capture_context(&document)?;
     let mut archived_only: Vec<_> = settings
         .preferences
         .keys()
         .filter(|key| match key.as_str() {
             "startInTray" => start_in_tray.is_none(),
             "livePreview" => preview_fps.is_none(),
+            name if CONTEXT_FIELDS.contains(&name) => {
+                capture_context.text.is_none()
+                    || capture_context
+                        .fields
+                        .iter()
+                        .any(|field| field.name == name && field.state != LegacyContextState::Ready)
+            }
             _ => true,
         })
         .cloned()
@@ -215,9 +252,87 @@ fn project(
         source,
         start_in_tray,
         preview_fps,
+        capture_context,
         profiles,
         archived_only,
     })
+}
+
+fn context_state(name: &str, value: Option<&Value>) -> LegacyContextState {
+    let Some(value) = value else {
+        return LegacyContextState::Missing;
+    };
+    if name == "sequence" {
+        return if value
+            .as_u64()
+            .is_some_and(|sequence| sequence <= MAX_EXACT_LEGACY_SEQUENCE)
+        {
+            LegacyContextState::Ready
+        } else {
+            LegacyContextState::Unsupported
+        };
+    }
+    let Some(text) = value.as_str() else {
+        return LegacyContextState::Unsupported;
+    };
+    if text.chars().any(|character| character.is_control()
+        || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        return LegacyContextState::Unsupported;
+    }
+    if text.trim().is_empty() {
+        return LegacyContextState::Empty;
+    }
+    if text
+        .encode_utf16()
+        .take(MAX_CONTEXT_DRAFT_UNITS + 1)
+        .count()
+        > MAX_CONTEXT_DRAFT_UNITS
+    {
+        return LegacyContextState::TooLong;
+    }
+    LegacyContextState::Ready
+}
+
+fn project_capture_context(document: &Value) -> Result<LegacyCaptureContextPreview, ProjectError> {
+    let mut fields: Vec<_> = CONTEXT_FIELDS
+        .into_iter()
+        .map(|name| LegacyContextField {
+            name,
+            state: context_state(name, document.get(name)),
+        })
+        .collect();
+    let mut text = None;
+    if !fields.iter().any(|field| {
+        matches!(
+            field.state,
+            LegacyContextState::Unsupported | LegacyContextState::TooLong
+        )
+    }) {
+        let entries = fields
+            .iter()
+            .filter(|field| field.state == LegacyContextState::Ready)
+            .map(|field| {
+                serde_json::to_string(&document[field.name])
+                    .map(|value| format!("\"{}\":{value}", field.name))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ProjectError::Integrity("legacy capture context cannot be represented"))?;
+        if !entries.is_empty() {
+            let draft = format!("{{{}}}", entries.join(","));
+            if draft.encode_utf16().count() <= MAX_CONTEXT_DRAFT_UNITS
+                && crate::check_context(&draft).is_ok()
+            {
+                text = Some(draft);
+            } else {
+                for field in &mut fields {
+                    if field.state == LegacyContextState::Ready {
+                        field.state = LegacyContextState::TooLong;
+                    }
+                }
+            }
+        }
+    }
+    Ok(LegacyCaptureContextPreview { text, fields })
 }
 
 fn preview_profile(index: usize, field: &Value) -> LegacyProfilePreview {
@@ -373,6 +488,115 @@ mod tests {
             dpi_y: Some(144),
             primary: true,
         }]
+    }
+
+    #[test]
+    fn legacy_capture_context_projects_exact_named_values_across_all_versions() {
+        for version in 1..=6 {
+            let mut input = fixture(version);
+            input["testId"] = json!("SYN-08");
+            input["device"] = json!(" 设备 \"仿真\" ");
+            input["station"] = json!("test-lab");
+            input["operator"] = json!("synthetic");
+            input["sequence"] = json!(0);
+            let preview = projected(input, version);
+            let draft = preview.capture_context.text.unwrap();
+            let value: Value = serde_json::from_str(&draft).unwrap();
+            assert_eq!(
+                value,
+                json!({
+                    "testId":"SYN-08", "device":" 设备 \"仿真\" ", "station":"test-lab",
+                    "operator":"synthetic", "sequence":0
+                })
+            );
+            assert!(draft.starts_with("{\"testId\":"));
+            assert!(
+                preview
+                    .capture_context
+                    .fields
+                    .iter()
+                    .all(|field| field.state == LegacyContextState::Ready)
+            );
+            assert!(
+                !preview
+                    .archived_only
+                    .iter()
+                    .any(|name| CONTEXT_FIELDS.contains(&name.as_str()))
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_capture_context_distinguishes_missing_empty_and_unrepresentable_fields() {
+        let mut input = fixture(6);
+        input["testId"] = json!("");
+        input["device"] = json!("fixture");
+        input["station"] = json!(" \t hidden");
+        input["sequence"] = json!(1.25);
+        let preview = projected(input, 6);
+        assert_eq!(preview.capture_context.text, None);
+        assert_eq!(
+            preview
+                .capture_context
+                .fields
+                .iter()
+                .map(|field| (field.name, field.state))
+                .collect::<Vec<_>>(),
+            vec![
+                ("testId", LegacyContextState::Empty),
+                ("device", LegacyContextState::Ready),
+                ("station", LegacyContextState::Unsupported),
+                ("operator", LegacyContextState::Missing),
+                ("sequence", LegacyContextState::Unsupported),
+            ],
+        );
+        assert!(preview.archived_only.iter().any(|name| name == "sequence"));
+        assert!(preview.archived_only.iter().any(|name| name == "device"));
+        assert_eq!(
+            context_state("operator", Some(&json!("spoof\u{202e}"))),
+            LegacyContextState::Unsupported
+        );
+        assert_eq!(
+            context_state("sequence", Some(&json!(-1))),
+            LegacyContextState::Unsupported
+        );
+        assert_eq!(
+            context_state("sequence", Some(&json!(9_007_199_254_740_992u64))),
+            LegacyContextState::Unsupported
+        );
+        assert_eq!(
+            context_state("sequence", Some(&json!(MAX_EXACT_LEGACY_SEQUENCE))),
+            LegacyContextState::Ready
+        );
+    }
+
+    #[test]
+    fn legacy_capture_context_refuses_overlong_draft_without_truncation() {
+        let mut input = fixture(6);
+        input["testId"] = json!("🛰".repeat(92));
+        input["device"] = json!("x".repeat(72));
+        let preview = projected(input, 6);
+        assert!(preview.capture_context.text.is_none());
+        assert_eq!(
+            preview.capture_context.fields[0].state,
+            LegacyContextState::TooLong
+        );
+        assert_eq!(
+            preview.capture_context.fields[1].state,
+            LegacyContextState::TooLong
+        );
+        let mut empty = fixture(6);
+        empty["device"] = json!("  ");
+        let preview = projected(empty, 6);
+        assert!(preview.capture_context.text.is_none());
+        assert_eq!(
+            preview.capture_context.fields[0].state,
+            LegacyContextState::Missing
+        );
+        assert_eq!(
+            preview.capture_context.fields[1].state,
+            LegacyContextState::Empty
+        );
     }
 
     #[test]
