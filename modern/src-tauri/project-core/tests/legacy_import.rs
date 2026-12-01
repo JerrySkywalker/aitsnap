@@ -224,6 +224,20 @@ fn imports_both_capture_layouts_and_retains_source_bytes() {
     assert_eq!(fs::read(&flat_path).unwrap(), old_flat);
     assert_eq!(fs::read(legacy.join("region.bmp")).unwrap(), local_bmp);
     assert_eq!(fs::read(nested.join("region.png")).unwrap(), local_png);
+
+    let manifest_receipt = destination.join("legacy/receipt.json");
+    let mut swapped = persisted;
+    for field in ["archive", "source_sha256"] {
+        let first = swapped["artifacts"][0][field].clone();
+        let second = swapped["artifacts"][1][field].clone();
+        swapped["artifacts"][0][field] = second;
+        swapped["artifacts"][1][field] = first;
+    }
+    fs::write(&manifest_receipt, serde_json::to_vec(&swapped).unwrap()).unwrap();
+    assert!(inspect(&destination).is_err());
+    let rejected = root.join("binding-rejected.png");
+    assert!(render_legacy_scene(&destination, "batch-one", "fixture-scene", &rejected).is_err());
+    assert!(!rejected.exists());
 }
 
 #[test]

@@ -9,13 +9,23 @@ mod native {
             Input::KeyboardAndMouse::{
                 MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_F8,
             },
-            WindowsAndMessaging::{GetMessageW, MSG, PostThreadMessageW, WM_HOTKEY, WM_QUIT},
+            WindowsAndMessaging::{
+                GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
+            },
         },
     };
 
     pub struct Hotkey {
         thread_id: u32,
         worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Hotkey {
+        pub fn is_active(&self) -> bool {
+            self.worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        }
     }
 
     impl Drop for Hotkey {
@@ -36,6 +46,8 @@ mod native {
             .name("aitsnap-hotkey".into())
             .spawn(move || unsafe {
                 let mut message = MSG::default();
+                // Establish the thread queue before advertising its ID to the owner.
+                PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE);
                 const ID: i32 = 1;
                 if RegisterHotKey(
                     null_mut(),
@@ -53,7 +65,8 @@ mod native {
                 }
                 while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
                     if message.message == WM_HOTKEY && message.wParam == ID as usize {
-                        crate::front(&app);
+                        let focus = app.clone();
+                        let _ = app.run_on_main_thread(move || crate::front(&focus));
                     }
                 }
                 UnregisterHotKey(null_mut(), ID);
@@ -72,6 +85,13 @@ pub use native::{Hotkey, register};
 
 #[cfg(not(windows))]
 pub struct Hotkey;
+
+#[cfg(not(windows))]
+impl Hotkey {
+    pub fn is_active(&self) -> bool {
+        false
+    }
+}
 
 #[cfg(not(windows))]
 pub fn register(_: tauri::AppHandle) -> Option<Hotkey> {

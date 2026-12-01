@@ -7,7 +7,7 @@ import { WordReportPane } from './WordReportPane';
 
 type Rect = { x:number; y:number; width:number; height:number };
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
-type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureReady:boolean };
+type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureId:string|null };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
 type Layer = Rect & { assetId:string };
 type Scene = { width:number; height:number; layers:Layer[] };
@@ -17,10 +17,10 @@ const initialRect: Rect = {x:0,y:0,width:1,height:1};
 const fields: Array<[keyof Rect,string]> = [['x','X'],['y','Y'],['width','宽度'],['height','高度']];
 const message = (error:unknown) => typeof error === 'string' ? error : '本机操作失败。';
 
-function NumericRect({value, change}: {value:Rect; change:(value:Rect)=>void}) {
+function NumericRect({value, change, disabled}: {value:Rect; change:(value:Rect)=>void; disabled:boolean}) {
   return <div className="rect-fields">
     {fields.map(([key,label]) => <label key={key}>{label}
-      <input type="number" step="1" required min={key === 'width' || key === 'height' ? 1 : undefined}
+      <input type="number" disabled={disabled} step="1" required min={key === 'width' || key === 'height' ? 1 : undefined}
         value={value[key]} onChange={event => change({...value,[key]:Math.trunc(event.target.valueAsNumber || 0)})}/>
     </label>)}
   </div>;
@@ -81,7 +81,7 @@ function AssetThumbnail({asset}: {asset:Asset}) {
 }
 
 function App() {
-  const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,clipboardCaptureReady:false});
+  const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,clipboardCaptureId:null});
   const [region,setRegion]=useState<Rect>(initialRect);
   const [context,setContext]=useState('');
   const [assets,setAssets]=useState<Asset[]>([]);
@@ -177,18 +177,23 @@ function App() {
     <main>
       <section className="pane" aria-label="截图区域">
         <h1>截图区域</h1>
-        <Layout items={options.displays} chosen={region} onSelect={chooseRegion}/>
+        <Layout key={options.layoutEpoch} items={options.displays} chosen={region} onSelect={chooseRegion}/>
         <div className="monitors">{options.displays.map((display,index)=>
           <button type="button" key={display.id} onClick={()=>chooseRegion(display.bounds)}>
             {index+1} · {display.bounds.width} × {display.bounds.height}{display.primary?' · 主屏':''}
           </button>)}</div>
-        <NumericRect value={region} change={chooseRegion}/>
+        <NumericRect value={region} change={chooseRegion} disabled={busy||regionEpoch!==options.layoutEpoch}/>
         <label>上下文（可选）<input maxLength={256} value={context} onChange={event=>setContext(event.target.value)}/></label>
         <button type="button" className="primary" disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch||region.width<1||region.height<1}
           onClick={capture}>截取所选区域</button>
-        <button type="button" disabled={busy||!options.clipboardCaptureReady} onClick={()=>void run(async()=>{
-          await invoke('copy_latest_capture');setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
+        <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
+          await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
         <p className="hint">{options.globalShortcutActive?'Ctrl+Shift+F8 打开工作台':'全局热键当前不可用'}</p>
+        {!options.globalShortcutActive&&<button type="button" disabled={busy} onClick={()=>void run(async()=>{
+          const active=await invoke<boolean>('retry_global_shortcut');
+          setOptions(current=>({...current,globalShortcutActive:active}));
+          setStatus(active?'已恢复全局热键。':'未能注册全局热键。释放 Ctrl+Shift+F8 后可以重试。');
+        })}>重试全局热键</button>}
         <h2>原图</h2>
         <div className="assets">{assets.length ? assets.map(entry=>
           <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>
@@ -201,9 +206,9 @@ function App() {
           {view?.scene===scene ? <img src={view.url} alt="场景合成预览"/> : asset ? <AssetThumbnail asset={asset}/> : <span>添加原图以创建场景。</span>}
         </div>
         <div className="canvas">
-          <label>画布宽度<input type="number" min={1} max={4096} value={canvas.width}
+          <label>画布宽度<input type="number" min={1} max={4096} disabled={busy} value={canvas.width}
             onChange={event=>setCanvas({...canvas,width:Math.trunc(event.target.valueAsNumber||0)})}/></label>
-          <label>画布高度<input type="number" min={1} max={4096} value={canvas.height}
+          <label>画布高度<input type="number" min={1} max={4096} disabled={busy} value={canvas.height}
             onChange={event=>setCanvas({...canvas,height:Math.trunc(event.target.valueAsNumber||0)})}/></label>
           <button type="button" disabled={busy||!asset||layers.length>=16||canvas.width<1||canvas.height<1}
             onClick={addLayer}>加入所选原图</button>
@@ -216,7 +221,7 @@ function App() {
               <button type="button" disabled={busy} onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button>
             </div>
           </div>
-          <NumericRect value={layer} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
+          <NumericRect value={layer} disabled={busy} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
         </li>)}</ol>
         <div className="actions">
           <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>

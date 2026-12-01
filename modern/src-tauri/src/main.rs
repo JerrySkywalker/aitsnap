@@ -30,11 +30,16 @@ use tauri::{
     tray::TrayIconBuilder,
 };
 
+struct LatestCapture {
+    id: String,
+    frame: Arc<RgbaFrame>,
+}
+
 struct Project {
     workspace: Workspace,
     layout: Mutex<DisplayLayout>,
     capture: Mutex<()>,
-    latest: Mutex<Option<Arc<RgbaFrame>>>,
+    latest: Mutex<Option<LatestCapture>>,
     clipboard_copy: Mutex<()>,
     hotkey: Mutex<Option<hotkey::Hotkey>>,
 }
@@ -71,7 +76,7 @@ struct CaptureOptions {
     displays: Vec<Display>,
     layout_epoch: u32,
     global_shortcut_active: bool,
-    clipboard_capture_ready: bool,
+    clipboard_capture_id: Option<String>,
 }
 
 #[tauri::command]
@@ -91,13 +96,30 @@ async fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> 
             .hotkey
             .lock()
             .map_err(|_| "热键状态不可用。")?
-            .is_some(),
-        clipboard_capture_ready: state
+            .as_ref()
+            .is_some_and(hotkey::Hotkey::is_active),
+        clipboard_capture_id: state
             .latest
             .lock()
             .map_err(|_| "截图当前不可用。")?
-            .is_some(),
+            .as_ref()
+            .map(|capture| capture.id.clone()),
     })
+}
+
+#[tauri::command]
+async fn retry_global_shortcut(app: AppHandle) -> UiResult<bool> {
+    background(move || {
+        let state = app.state::<Project>();
+        let mut shortcut = state.hotkey.lock().map_err(|_| "热键状态不可用。")?;
+        if shortcut.as_ref().is_some_and(hotkey::Hotkey::is_active) {
+            return Ok(true);
+        }
+        shortcut.take();
+        *shortcut = hotkey::register(app.clone());
+        Ok(shortcut.is_some())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -156,14 +178,21 @@ async fn capture_selected(
             .workspace
             .ingest_rgba(rect.width, rect.height, frame.rgba(), &context)
             .map_err(|e| e.to_string())?;
-        *state.latest.lock().map_err(|_| "截图当前不可用。")? = Some(Arc::new(frame));
+        *state.latest.lock().map_err(|_| "截图当前不可用。")? = Some(LatestCapture {
+            id: asset.id.clone(),
+            frame: Arc::new(frame),
+        });
         Ok(Some(asset))
     })
     .await
 }
 
 #[tauri::command]
-async fn copy_latest_capture(app: AppHandle, window: WebviewWindow) -> UiResult<()> {
+async fn copy_latest_capture(
+    app: AppHandle,
+    window: WebviewWindow,
+    capture_id: String,
+) -> UiResult<()> {
     background(move || {
         let state = app.state::<Project>();
         let _operation = state
@@ -175,8 +204,9 @@ async fn copy_latest_capture(app: AppHandle, window: WebviewWindow) -> UiResult<
             .lock()
             .map_err(|_| "截图当前不可用。")?
             .as_ref()
-            .cloned()
-            .ok_or("请先截取当前会话中的图像。")?;
+            .filter(|capture| capture.id == capture_id)
+            .map(|capture| Arc::clone(&capture.frame))
+            .ok_or("最新截图已经变化。请刷新后重新确认。")?;
         let answer = MessageDialog::new()
             .set_parent(&window)
             .set_title("确认复制截图")
@@ -361,6 +391,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             capture_options,
+            retry_global_shortcut,
             capture_selected,
             copy_latest_capture,
             asset_entries,

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::contracts::{Layer, Scene, Settings};
-use super::{ImportReceipt, InputKind, decode_legacy, format_of, from_json};
+use super::{
+    ImportReceipt, InputKind, decode_legacy, format_of, from_json, verify_receipt_bindings,
+};
 use crate::{ExportReceipt, MAX_PNG_BYTES, ProjectError, image, storage};
 use image_codec::RgbaImage;
 use serde::Serialize;
@@ -217,11 +219,7 @@ pub fn render_legacy_scene(
     let root = storage::Directory::open(workspace, false)?;
     let archive = root.child(OsStr::new("legacy"), false)?;
     let receipt: ImportReceipt = archive.read_json("receipt.json", super::MAX_DOCUMENT_BYTES)?;
-    if receipt.schema_version != 1 {
-        return Err(ProjectError::Integrity(
-            "unsupported Modern legacy import receipt",
-        ));
-    }
+    verify_receipt_bindings(&archive, &receipt)?;
     if !receipt
         .artifacts
         .iter()

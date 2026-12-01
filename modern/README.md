@@ -7,13 +7,13 @@ AITSnap Modern is an independently buildable React and Tauri candidate for x64 W
 1. 刷新显示器，从示意图拖出大致区域，或输入物理像素坐标。负坐标可用于位于主屏左侧或上方的显示器。
 2. 选定范围后，用原生对话框确认一次截图。工作台在获取像素时隐藏，保存成功后可查看原图缩略图。
 3. 选取原图添加到场景，调整图层位置及尺寸，按需生成预览或另存合成 PNG。原图和上下文保留在本地工作区。按需调整图层顺序，并将场景保存为可重新打开的版本。
-4. 已登记热键打开工作台。剪贴板操作需要从界面主动触发。程序在收到退出请求后释放本机资源。
+4. 已登记热键打开工作台。如果 Ctrl+Shift+F8 被占用，释放后可在工作台重试。剪贴板操作需要从界面主动触发。程序在收到退出请求后释放本机资源。
 
 ## Local use
 
 Refresh the monitor layout, choose a rectangle in physical pixels, and confirm just before capture. Select saved captures and add them to a compositing scene. Reorder the layers, save an editable scene revision, or export to a new local PNG. Reopening a revision checks its recorded original image digests. The original files remain bound to their stored digests and the captured context.
 
-The tray opens the workbench or exits. Ctrl+Shift+F8 opens the workbench when registration succeeds. Clipboard data is written only from the explicit Copy action.
+The tray opens the workbench or exits. Ctrl+Shift+F8 opens the workbench when registration succeeds. If the shortcut is in use, release it and retry registration from the workbench. Clipboard data is written only from the explicit Copy action.
 
 ## Build
 
