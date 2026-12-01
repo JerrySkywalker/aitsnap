@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
+import { CaptureBatchPane } from './CaptureBatchPane';
 
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
 type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureId:string|null };
@@ -195,6 +196,8 @@ function App() {
           setStatus(active?'已恢复全局热键。':'未能注册全局热键。释放 Ctrl+Shift+F8 后可以重试。');
         })}>重试全局热键</button>}
         <LiveCapturePreview rect={region} epoch={regionEpoch} disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch}/>
+        <CaptureBatchPane rect={region} selectionEpoch={regionEpoch} layoutEpoch={options.layoutEpoch}
+          context={context} disabled={busy} onAssetsSaved={()=>refresh(false)}/>
         <h2>原图</h2>
         <div className="assets">{assets.length ? assets.map(entry=>
           <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>

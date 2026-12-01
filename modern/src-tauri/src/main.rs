@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod batch;
 mod hotkey;
 mod preview;
 
@@ -56,6 +57,19 @@ async fn background<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(job)
         .await
         .map_err(|_| "本机任务无法完成。".to_owned())?
+}
+
+fn with_hidden_workbench<T>(
+    window: &WebviewWindow,
+    capture: impl FnOnce() -> UiResult<T>,
+) -> UiResult<T> {
+    window.hide().map_err(|_| "无法隐藏截图工作台。")?;
+    std::thread::sleep(Duration::from_millis(160));
+    let result = capture();
+    window
+        .show()
+        .map_err(|_| "已尝试恢复截图工作台，但窗口不可用。")?;
+    result
 }
 
 fn front(app: &AppHandle) {
@@ -170,14 +184,9 @@ async fn capture_selected(
         if !accepted {
             return Ok(None);
         }
-        window.hide().map_err(|_| "无法隐藏截图工作台。")?;
-        std::thread::sleep(Duration::from_millis(160));
-        let captured = capture_rect_checked(rect, &selected_layout);
-        let shown = window.show();
-        if shown.is_err() {
-            return Err("已尝试恢复截图工作台，但窗口不可用。".into());
-        }
-        let frame = captured.map_err(|e| e.to_string())?;
+        let frame = with_hidden_workbench(&window, || {
+            capture_rect_checked(rect, &selected_layout).map_err(|error| error.to_string())
+        })?;
         let asset = state
             .workspace
             .ingest_rgba(rect.width, rect.height, frame.rgba(), &context)
@@ -401,6 +410,10 @@ fn main() {
             preview::read_live_preview,
             preview::stop_live_preview,
             capture_selected,
+            batch::capture_batch,
+            batch::capture_profiles,
+            batch::save_capture_profile,
+            batch::open_capture_profile,
             copy_latest_capture,
             asset_entries,
             thumbnail,

@@ -15,6 +15,12 @@ Refresh the monitor layout, choose a rectangle in physical pixels, and confirm j
 
 The tray opens the workbench or exits. Ctrl+Shift+F8 opens the workbench when registration succeeds. If the shortcut is in use, release it and retry registration from the workbench. Clipboard data is written only from the explicit Copy action.
 
+## Batch capture / 多区域采集
+
+Add physical rectangles from the display map to a capture batch. Choose whether to keep originals, copy one selected region to the clipboard, or do both. A saved profile retains the full display layout. After the display layout changes, review the physical rectangles and confirm the new layout before capture.
+
+把选区加入多区域采集，选择保存原图、复制一个区域，或同时保存和复制。采集配置保留保存时的显示布局。显示布局变化后，先检查各区域的物理坐标，再确认使用当前布局。
+
 ## Build
 
 From this directory, run `npm --prefix web ci`, then `npm --prefix web run build`. With the Windows MSVC toolchain, run `cargo build --manifest-path src-tauri/Cargo.toml --release --locked`. Both dependency locks use the public registries and no private input packages. With both caches populated, add `--offline` to npm and Cargo. A console can specify an existing isolated directory using `aitsnap-modern.exe --workspace-dir <local-directory>`.
