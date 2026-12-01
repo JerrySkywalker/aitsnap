@@ -7,6 +7,8 @@ commands.allow = [
   "preview_legacy_settings",
   "apply_legacy_preferences",
   "save_legacy_capture_profile",
+  "preview_legacy_rollback",
+  "rollback_legacy_preferences",
   "capture_options",
   "retry_global_shortcut",
   "capture_controls",

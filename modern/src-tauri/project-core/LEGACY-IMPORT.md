@@ -28,7 +28,7 @@ Open the new workspace with aitsnap-modern --workspace-dir. In the capture pane 
 | Output paths, image format, filename template, output routing, hotkeys, clipboard source, sequence/context values, selected scenes and Word options | Keep the values in the exact legacy archive. Choose Modern routes and bindings separately where the application supports them. |
 | Appearance, legacy follow-screen, auto-preview and per-region display numbering | Keep the original values in the archive for inspection. |
 
-A saved imported profile records the source archive, complete SHA-256, schema and profile index. Saving the same reviewed record against the same calibration returns the existing Modern revision. Capture uses a separate configuration load and the usual authorization. Startup and preview rate retain their individual source identities in the saved preferences revision.
+A saved imported profile uses a legacy-prefixed identity and records the source archive, complete SHA-256, schema and profile index. Missing or modified provenance makes that record invalid. Saving the same reviewed record against the same calibration returns the existing Modern revision. Capture uses a separate configuration load and the usual authorization. Startup and preview rate retain their individual source identities in the saved preferences revision. To undo the last preferences migration, choose **核对上次设置迁移**, inspect which values and origins will be restored, and confirm **撤回上次迁移** in the native dialog. An intervening edit to a migrated field disables rollback. Other preferences are preserved. A separate capture profile revision is not deleted by preferences rollback.
 
 The importer stages a new workspace on the selected local volume. Existing destinations stay intact. Validation failure rolls back the files and directories created by the importer. If final publication is blocked or recovery encounters a foreign entry, the importer preserves the pending stage for inspection. The prior source documents and images remain unchanged. One request accepts up to 64 documents and 512 MiB of archived input; the Modern image limits remain in effect.
 
@@ -41,3 +41,5 @@ The importer stages a new workspace on the selected local volume. Existing desti
 ### 应用已归档的旧设置
 
 使用显式工作区打开 Modern 后，在截图区域展开「迁移已归档的旧设置」，选择并预览归档。可单独核对并应用启动显示和手动预览的 1、2 或 5 帧/秒。点击应用后还需原生确认。只有旧显示器标识与物理边界均匹配当前布局时，才能将所选采集配置保存为新版本，之后可在多区域采集中另行载入。旧路径、文件命名、热键、剪贴板来源、自动预览、外观、场景选取及 Word 路由均保存在原始归档。
+
+若需恢复上次迁移前的启动显示或预览速度，先点「核对上次设置迁移」，查看值和来源，再通过原生确认撤回。相关字段已改动时需保留现有设置。撤回只写入一次新设置修订，其他偏好和独立保存的采集配置仍可正常使用。

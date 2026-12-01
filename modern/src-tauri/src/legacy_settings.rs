@@ -182,6 +182,61 @@ pub async fn apply_legacy_preferences(
 }
 
 #[tauri::command]
+pub async fn preview_legacy_rollback(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> UiResult<LegacyPreferenceTarget> {
+    owned(&window)?;
+    background(move || chrome::legacy_preference_target(&app)).await
+}
+
+#[tauri::command]
+pub async fn rollback_legacy_preferences(
+    app: AppHandle,
+    window: WebviewWindow,
+    revision: String,
+) -> UiResult<Option<chrome::LegacyRollbackReceipt>> {
+    owned(&window)?;
+    background(move || {
+        let target = chrome::legacy_preference_target(&app)?;
+        if target.revision != revision {
+            return Err("设置已更新。请重新核对撤回内容。".into());
+        }
+        let rollback = target
+            .rollback
+            .ok_or("上次迁移已撤回，或相关设置已更改。")?;
+        let mut fields = Vec::new();
+        if let Some(startup) = rollback.startup {
+            let placement = |hidden| {
+                if hidden {
+                    "进入通知区域"
+                } else {
+                    "显示工作台"
+                }
+            };
+            fields.push(format!(
+                "启动显示：{} → {}",
+                placement(startup.after),
+                placement(startup.before)
+            ));
+        }
+        if let Some(rate) = rollback.preview_rate {
+            fields.push(format!(
+                "手动实时预览默认速度：{} → {} 帧/秒",
+                rate.after, rate.before
+            ));
+        }
+        let approved = confirm(
+            &window,
+            "确认撤回旧设置迁移",
+            format!("工作区设置修订 {}\n\n{}", revision, fields.join("\n"),),
+        );
+        chrome::apply_legacy_rollback(&app, &revision, approved)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn save_legacy_capture_profile(
     app: AppHandle,
     window: WebviewWindow,

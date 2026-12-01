@@ -14,14 +14,91 @@ pub(crate) const SCENE_OUTPUT: &str = "scene-output";
 pub(crate) const REGION_OUTPUT: &str = "region-output";
 const MAX_OUTPUT_PIXELS: u64 = 2_097_152;
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NativeViewer {
+    hwnd: usize,
+    owner_thread: u32,
+}
+
+#[cfg(windows)]
+impl NativeViewer {
+    fn read(viewer: &WebviewWindow) -> UiResult<Self> {
+        let hwnd = viewer.hwnd().map_err(|_| "无法核对原生预览窗口。")?.0 as usize;
+        let owner_thread = Self::owner_thread(hwnd);
+        if owner_thread == 0 {
+            return Err("原生预览窗口已关闭。".into());
+        }
+        Ok(Self { hwnd, owner_thread })
+    }
+
+    fn owner_thread(hwnd: usize) -> u32 {
+        use windows_sys::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow},
+        };
+        let hwnd = hwnd as HWND;
+        let mut owner = 0;
+        // These queries only inspect kernel window identity. They do not
+        // dispatch WebView calls or process messages while capture is locked.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+        if owner == std::process::id() && unsafe { IsWindow(hwnd) } != 0 {
+            thread
+        } else {
+            0
+        }
+    }
+
+    fn is_live(self) -> bool {
+        Self::owner_thread(self.hwnd) == self.owner_thread
+    }
+}
+
 #[derive(Default)]
 struct ViewerLifetime {
     destroyed: AtomicBool,
+    #[cfg(windows)]
+    native: Option<NativeViewer>,
 }
 
 impl ViewerLifetime {
+    fn bind(_viewer: &WebviewWindow) -> UiResult<Self> {
+        #[cfg(windows)]
+        {
+            let native = NativeViewer::read(_viewer)?;
+            Ok(Self {
+                destroyed: AtomicBool::new(false),
+                native: Some(native),
+            })
+        }
+        #[cfg(not(windows))]
+        Ok(Self::default())
+    }
+
     fn is_live(&self) -> bool {
-        !self.destroyed.load(Ordering::Acquire)
+        if self.destroyed.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.native.is_some_and(|window| !window.is_live()) {
+            return false;
+        }
+        true
+    }
+
+    fn matches_viewer(&self, viewer: &WebviewWindow) -> bool {
+        #[cfg(windows)]
+        {
+            self.native
+                .is_some_and(|native| NativeViewer::read(viewer).is_ok_and(|now| now == native))
+        }
+        #[cfg(not(windows))]
+        viewer.is_visible().is_ok()
+    }
+
+    fn is_current_viewer(&self, app: &AppHandle) -> bool {
+        app.get_webview_window(SCENE_OUTPUT)
+            .is_some_and(|viewer| self.matches_viewer(&viewer))
     }
 
     fn retire(&self) {
@@ -144,6 +221,24 @@ fn reopen_presented_viewer(
     lock_output(output)?.reopen(observed, png)
 }
 
+fn publish_new_viewer(
+    output: &Mutex<SceneOutput>,
+    lifetime: &Arc<ViewerLifetime>,
+    png: Vec<u8>,
+    is_current_viewer: impl FnOnce() -> bool,
+) -> UiResult<u32> {
+    if !is_current_viewer() || !lifetime.is_live() {
+        return Err("原生预览窗口已关闭或更换。".into());
+    }
+    let mut output = lock_output(output)?;
+    let epoch = output.open(lifetime.clone(), png)?;
+    if !lifetime.is_live() {
+        output.clear(lifetime);
+        return Err("原生预览窗口已关闭。".into());
+    }
+    Ok(epoch)
+}
+
 pub(crate) fn create_window(
     app: &AppHandle,
     owner: &WebviewWindow,
@@ -201,6 +296,9 @@ pub async fn open_scene_output(
         let prior = lock_output(&state.scene_output)?.session.clone();
         if let Some(viewer) = app.get_webview_window(SCENE_OUTPUT) {
             let prior = prior.as_ref().ok_or("场景预览正在关闭。")?;
+            if !prior.lifetime.matches_viewer(&viewer) {
+                return Err("场景预览已更换。请重新打开。".into());
+            }
             return reopen_presented_viewer(&state.scene_output, prior, png, || {
                 viewer.show().map_err(|_| "无法显示场景预览。")?;
                 viewer.set_focus().map_err(|_| "无法激活场景预览。".into())
@@ -208,7 +306,13 @@ pub async fn open_scene_output(
         }
 
         let viewer = create_window(&app, &window, SCENE_OUTPUT, "AITSnap 场景预览")?;
-        let lifetime = Arc::new(ViewerLifetime::default());
+        let lifetime = match ViewerLifetime::bind(&viewer) {
+            Ok(bound) => Arc::new(bound),
+            Err(error) => {
+                let _ = viewer.close();
+                return Err(error);
+            }
+        };
         let bound_lifetime = lifetime.clone();
         let owner = app.clone();
         viewer.on_window_event(move |event| {
@@ -226,8 +330,9 @@ pub async fn open_scene_output(
             }
         });
 
-        let opened = lock_output(&state.scene_output)
-            .and_then(|mut output| output.open(lifetime.clone(), png));
+        let opened = publish_new_viewer(&state.scene_output, &lifetime, png, || {
+            lifetime.is_current_viewer(&app)
+        });
         let epoch = match opened {
             Ok(epoch) => epoch,
             Err(error) => {
@@ -311,6 +416,34 @@ mod tests {
             .open(lifetime.clone(), vec![pixels])
             .unwrap();
         ViewerSession { lifetime, epoch }
+    }
+
+    #[test]
+    fn missing_or_destroyed_native_new_viewer_cannot_publish_before_cleanup() {
+        let output = Mutex::new(SceneOutput::default());
+        let original = open(&output, 1);
+        let missing = Arc::new(ViewerLifetime::default());
+        assert!(publish_new_viewer(&output, &missing, vec![2], || false).is_err());
+        assert!(accepts_pending_update(&output, original.epoch).unwrap());
+        assert!(
+            publish_new_viewer(&output, &missing, vec![3], || {
+                missing.retire();
+                true
+            })
+            .is_err()
+        );
+        assert_eq!(
+            output.lock().unwrap().frame(0).unwrap(),
+            vec![1, 0, 0, 0, 1]
+        );
+
+        let replacement = Arc::new(ViewerLifetime::default());
+        let epoch = publish_new_viewer(&output, &replacement, vec![4], || true).unwrap();
+        let mut state = output.lock().unwrap();
+        original.lifetime.retire();
+        state.clear(&original.lifetime);
+        assert!(state.accepts(epoch));
+        assert_eq!(state.frame(0).unwrap(), vec![2, 0, 0, 0, 4]);
     }
 
     #[test]

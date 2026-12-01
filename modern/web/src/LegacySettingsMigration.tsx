@@ -7,6 +7,9 @@ import type { CaptureRect } from './LiveCapturePreview';
 type Source = {archive: string; sha256: string; schemaVersion: number};
 type Region = {name: string; enabled: boolean; rect: CaptureRect};
 type Profile = {index: number; name: string; regions: Region[]};
+type PreferenceChange<T> = {before: T; after: T; beforeSource: Source | null; afterSource: Source};
+type Rollback = {startup: PreferenceChange<boolean> | null; previewRate: PreferenceChange<number> | null};
+type RollbackReview = {revision: string; rollback: Rollback | null};
 type Review = {
   archived: {
     source: Source;
@@ -30,6 +33,7 @@ export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfi
   const [sources, setSources] = useState<Source[] | null>(null);
   const [selected, setSelected] = useState('');
   const [review, setReview] = useState<Review | null>(null);
+  const [rollbackReview, setRollbackReview] = useState<RollbackReview | null>(null);
   const [profileIndex, setProfileIndex] = useState('');
   const [startup, setStartup] = useState(false);
   const [previewRate, setPreviewRate] = useState(false);
@@ -79,8 +83,28 @@ export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfi
     setReview(null);
     setStartup(false);
     setPreviewRate(false);
+    setRollbackReview(null);
     setNotice('已迁移所选偏好。');
     await onPreferencesApplied(revision, startup ? review.archived.startInTray ?? undefined : undefined);
+  });
+
+  const previewRollback = () => void run(async () => {
+    setRollbackReview(await invoke<RollbackReview>('preview_legacy_rollback'));
+  });
+
+  const rollback = () => void run(async () => {
+    if (!rollbackReview?.rollback) return;
+    const result = await invoke<{revision: string; startup: boolean | null} | null>('rollback_legacy_preferences', {
+      revision: rollbackReview.revision,
+    });
+    if (!result) {
+      setNotice('已取消撤回。');
+      return;
+    }
+    setReview(null);
+    setRollbackReview(null);
+    setNotice('已撤回上次迁移。');
+    await onPreferencesApplied(result.revision, result.startup ?? undefined);
   });
 
   const saveProfile = () => void run(async () => {
@@ -146,6 +170,21 @@ export function LegacySettingsMigration({disabled, onPreferencesApplied, onProfi
         <p>{review.archived.archivedOnly.join('、')}</p>
       </details>}
     </>}
+    <button type="button" disabled={busy} onClick={previewRollback}>核对上次设置迁移</button>
+    {rollbackReview && (
+      rollbackReview.rollback ? <fieldset disabled={busy}>
+        <legend>撤回上次设置迁移</legend>
+        {rollbackReview.rollback.startup && <p>
+          启动显示 · {describeStartup(rollbackReview.rollback.startup.after)} → {describeStartup(rollbackReview.rollback.startup.before)}
+          {rollbackReview.rollback.startup.beforeSource && <> · 旧来源 {rollbackReview.rollback.startup.beforeSource.sha256.slice(0, 12)}</>}
+        </p>}
+        {rollbackReview.rollback.previewRate && <p>
+          手动实时预览默认速度 · {rollbackReview.rollback.previewRate.after} → {rollbackReview.rollback.previewRate.before} 帧/秒
+          {rollbackReview.rollback.previewRate.beforeSource && <> · 旧来源 {rollbackReview.rollback.previewRate.beforeSource.sha256.slice(0, 12)}</>}
+        </p>}
+        <button type="button" onClick={rollback}>撤回上次迁移</button>
+      </fieldset> : <p>没有可撤回的设置迁移。</p>
+    )}
     {notice && <p role="status">{notice}</p>}
   </details>;
 }

@@ -2,7 +2,7 @@
 
 //! Immutable Modern capture profiles in signed physical desktop coordinates.
 
-use crate::{ProjectError, Workspace, is_id, new_id, storage, timestamp, validate_id};
+use crate::{ProjectError, Workspace, is_id, new_id, storage, timestamp};
 use aitsnap_capture_core::{Display, MAX_PIXELS, Rect};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, ffi::OsStr, io, path::Path};
@@ -14,6 +14,11 @@ const MAX_REGIONS: usize = 32;
 const MAX_DISPLAYS: usize = 32;
 const MAX_NAME_BYTES: usize = 256;
 const SCHEMA_VERSION: u8 = 1;
+const LEGACY_PROFILE_PREFIX: &str = "legacy-";
+
+pub fn is_capture_profile_id(id: &str) -> bool {
+    is_id(id) || id.strip_prefix(LEGACY_PROFILE_PREFIX).is_some_and(is_id)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -79,7 +84,10 @@ fn legacy_profile_id(
 ) -> Result<String, ProjectError> {
     let identity = serde_json::to_vec(&("legacy-capture-profile", name, profile, origin))
         .map_err(|_| ProjectError::Integrity("legacy capture profile origin cannot be encoded"))?;
-    Ok(storage::sha256(&identity))
+    Ok(format!(
+        "{LEGACY_PROFILE_PREFIX}{}",
+        storage::sha256(&identity)
+    ))
 }
 
 fn valid_name(value: &str) -> bool {
@@ -229,12 +237,15 @@ fn read_record(directory: &storage::Directory, id: &str) -> Result<ProfileRecord
     }
     validate(&record.profile)
         .map_err(|_| ProjectError::Integrity("saved capture profile contents are invalid"))?;
-    if let Some(origin) = &record.legacy_origin
-        && legacy_profile_id(&record.revision.name, &record.profile, origin)? != id
-    {
-        return Err(ProjectError::Integrity(
-            "legacy capture profile provenance changed",
-        ));
+    match (id.starts_with(LEGACY_PROFILE_PREFIX), &record.legacy_origin) {
+        (true, Some(origin))
+            if legacy_profile_id(&record.revision.name, &record.profile, origin)? == id => {}
+        (false, None) => {}
+        _ => {
+            return Err(ProjectError::Integrity(
+                "legacy capture profile provenance is missing or changed",
+            ));
+        }
     }
     Ok(record)
 }
@@ -349,7 +360,7 @@ impl Workspace {
             let path = Path::new(&name);
             if path.extension() == Some(OsStr::new("json"))
                 && let Some(id) = path.file_stem().and_then(OsStr::to_str)
-                && is_id(id)
+                && is_capture_profile_id(id)
             {
                 revisions.push(read_record(&directory, id)?.revision);
             }
@@ -365,8 +376,97 @@ impl Workspace {
 
     /// Load a saved snapshot for review. Reading never enumerates or activates displays.
     pub fn load_capture_profile(&self, id: &str) -> Result<CaptureProfile, ProjectError> {
-        validate_id(id)?;
+        if !is_capture_profile_id(id) {
+            return Err(ProjectError::Invalid(
+                "capture profile revision ID is invalid",
+            ));
+        }
         let directory = self.root.child(OsStr::new(DIRECTORY), false)?;
         Ok(read_record(&directory, id)?.profile)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod provenance_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_capture_profile_identity_requires_provenance_without_importer() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("owned-profile-workspace");
+        let workspace = Workspace::ensure_root(path.clone(), true).unwrap();
+        let profile = CaptureProfile {
+            regions: vec![CaptureRegion {
+                name: "Owned rectangle".into(),
+                enabled: true,
+                rect: Rect {
+                    x: -10,
+                    y: 2,
+                    width: 8,
+                    height: 3,
+                },
+            }],
+            displays: vec![Display {
+                id: "owned-display".into(),
+                bounds: Rect {
+                    x: -20,
+                    y: 0,
+                    width: 20,
+                    height: 20,
+                },
+                dpi_x: Some(96),
+                dpi_y: Some(96),
+                primary: true,
+            }],
+        };
+        let historical = workspace
+            .save_capture_profile("Ordinary", profile.clone())
+            .unwrap();
+        assert!(is_id(&historical.id));
+        assert_eq!(
+            workspace.load_capture_profile(&historical.id).unwrap(),
+            profile
+        );
+        let migrated = workspace
+            .save_profile_record(
+                "Migrated",
+                profile.clone(),
+                Some(LegacyProfileOrigin {
+                    source: LegacySettingsSource {
+                        archive: "document-0001.json".into(),
+                        sha256: "a".repeat(64),
+                        schema_version: 6,
+                    },
+                    profile_index: 0,
+                }),
+            )
+            .unwrap();
+        assert!(migrated.id.starts_with(LEGACY_PROFILE_PREFIX));
+        assert!(is_capture_profile_id(&migrated.id));
+        assert!(!is_id(&migrated.id));
+        assert_eq!(
+            workspace.load_capture_profile(&migrated.id).unwrap(),
+            profile
+        );
+        let record = path
+            .join("capture-profiles")
+            .join(format!("{}.json", migrated.id));
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert!(
+            data.as_object_mut()
+                .unwrap()
+                .remove("legacyOrigin")
+                .is_some()
+        );
+        std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(matches!(
+            workspace.load_capture_profile(&migrated.id),
+            Err(ProjectError::Integrity(_))
+        ));
+        assert_eq!(
+            workspace.load_capture_profile(&historical.id).unwrap(),
+            profile
+        );
     }
 }

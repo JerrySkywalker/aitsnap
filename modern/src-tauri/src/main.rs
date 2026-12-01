@@ -471,6 +471,8 @@ fn main() {
             legacy_settings::preview_legacy_settings,
             legacy_settings::apply_legacy_preferences,
             legacy_settings::save_legacy_capture_profile,
+            legacy_settings::preview_legacy_rollback,
+            legacy_settings::rollback_legacy_preferences,
             capture_options,
             chrome::retry_global_shortcut,
             chrome::capture_controls,

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::{Project, UiResult, background, hotkey};
-use aitsnap_project_core::{Workspace, legacy::LegacySettingsSource};
+use aitsnap_project_core::{
+    Workspace, capture_profiles::is_capture_profile_id, legacy::LegacySettingsSource,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{
@@ -57,6 +59,53 @@ impl LegacyPreferenceSources {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LegacyPreferenceChange<T> {
+    pub(crate) before: T,
+    pub(crate) after: T,
+    before_source: Option<LegacySettingsSource>,
+    after_source: LegacySettingsSource,
+}
+
+impl<T: Copy + PartialEq> LegacyPreferenceChange<T> {
+    fn apply(
+        value: &mut T,
+        source: &mut Option<LegacySettingsSource>,
+        desired: Option<T>,
+        archived: &LegacySettingsSource,
+    ) -> Option<Self> {
+        let after = desired?;
+        if *value == after && source.as_ref() == Some(archived) {
+            return None;
+        }
+        let before = std::mem::replace(value, after);
+        let before_source = source.replace(archived.clone());
+        Some(Self {
+            before,
+            after,
+            before_source,
+            after_source: archived.clone(),
+        })
+    }
+
+    fn agrees_with(&self, current: T, current_source: &Option<LegacySettingsSource>) -> bool {
+        self.after == current && current_source.as_ref() == Some(&self.after_source)
+    }
+
+    fn restore(&self, current: &mut T, current_source: &mut Option<LegacySettingsSource>) {
+        *current = self.before;
+        *current_source = self.before_source.clone();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LegacyPreferenceRollback {
+    pub(crate) startup: Option<LegacyPreferenceChange<bool>>,
+    pub(crate) preview_rate: Option<LegacyPreferenceChange<u8>>,
+}
+
 fn default_preview_rate(value: &u8) -> bool {
     *value == 2
 }
@@ -73,6 +122,8 @@ pub struct Preferences {
     preview_fps: u8,
     #[serde(skip_serializing_if = "LegacyPreferenceSources::is_empty")]
     legacy_sources: LegacyPreferenceSources,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_rollback: Option<LegacyPreferenceRollback>,
 }
 
 impl Default for Preferences {
@@ -88,6 +139,7 @@ impl Default for Preferences {
             minimize_to_tray: false,
             preview_fps: 2,
             legacy_sources: LegacyPreferenceSources::default(),
+            legacy_rollback: None,
         }
     }
 }
@@ -103,14 +155,71 @@ impl Preferences {
         startup: Option<bool>,
         fps: Option<u8>,
     ) {
-        if let Some(value) = startup {
-            self.start_in_tray = value;
-            self.legacy_sources.startup = Some(source.clone());
+        let startup = LegacyPreferenceChange::apply(
+            &mut self.start_in_tray,
+            &mut self.legacy_sources.startup,
+            startup,
+            source,
+        );
+        let preview_rate = LegacyPreferenceChange::apply(
+            &mut self.preview_fps,
+            &mut self.legacy_sources.preview_rate,
+            fps,
+            source,
+        );
+        if startup.is_some() || preview_rate.is_some() {
+            self.legacy_rollback = Some(LegacyPreferenceRollback {
+                startup,
+                preview_rate,
+            });
         }
-        if let Some(value) = fps {
-            self.preview_fps = value;
-            self.legacy_sources.preview_rate = Some(source.clone());
+    }
+
+    fn available_legacy_rollback(&self) -> Option<&LegacyPreferenceRollback> {
+        self.legacy_rollback.as_ref().filter(|plan| {
+            (plan.startup.is_some() || plan.preview_rate.is_some())
+                && plan.startup.as_ref().is_none_or(|change| {
+                    change.agrees_with(self.start_in_tray, &self.legacy_sources.startup)
+                })
+                && plan.preview_rate.as_ref().is_none_or(|change| {
+                    matches!(change.before, 1 | 2 | 5)
+                        && change.agrees_with(self.preview_fps, &self.legacy_sources.preview_rate)
+                })
+        })
+    }
+
+    fn plan_legacy_rollback(
+        &self,
+        expected: u64,
+        current: u64,
+        confirmed: bool,
+    ) -> UiResult<Option<(Self, Option<bool>)>> {
+        if !confirmed {
+            return Ok(None);
         }
+        if expected != current {
+            return Err("设置已更新。请重新核对撤回内容。".into());
+        }
+        let plan = self
+            .available_legacy_rollback()
+            .ok_or("上次迁移已撤回，或相关设置已更改。")?;
+        let mut settings = self.clone();
+        let mut startup = None;
+        if let Some(change) = &plan.startup {
+            change.restore(
+                &mut settings.start_in_tray,
+                &mut settings.legacy_sources.startup,
+            );
+            startup = Some(change.before);
+        }
+        if let Some(change) = &plan.preview_rate {
+            change.restore(
+                &mut settings.preview_fps,
+                &mut settings.legacy_sources.preview_rate,
+            );
+        }
+        settings.legacy_rollback = None;
+        Ok(Some((settings, startup)))
     }
 
     fn normalize(&mut self) -> UiResult<[Option<hotkey::Chord>; 2]> {
@@ -131,10 +240,7 @@ impl Preferences {
                 binding.shortcut = shortcut;
                 chords[slot] = Some(chord);
                 if let Action::Profile { profile_id, .. } = &binding.action
-                    && (profile_id.len() != 64
-                        || !profile_id
-                            .bytes()
-                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+                    && !is_capture_profile_id(profile_id)
                 {
                     return Err(format!("{}需要选择一个已保存的采集配置版本。", SLOTS[slot]));
                 }
@@ -400,6 +506,7 @@ pub async fn update_capture_controls(
         // General settings edits cannot supply legacy provenance.
         preferences.preview_fps = runtime.preferences.preview_fps;
         preferences.legacy_sources = runtime.preferences.legacy_sources.clone();
+        preferences.legacy_rollback = runtime.preferences.legacy_rollback.clone();
         if preferences.start_in_tray != runtime.preferences.start_in_tray {
             preferences.legacy_sources.startup = None;
         }
@@ -774,15 +881,55 @@ pub(crate) fn legacy_preference_target(app: &AppHandle) -> UiResult<LegacyPrefer
         revision: runtime.revision.to_string(),
         start_in_tray: runtime.preferences.start_in_tray,
         preview_fps: runtime.preferences.preview_fps,
+        rollback: runtime.preferences.available_legacy_rollback().cloned(),
     })
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LegacyPreferenceTarget {
-    revision: String,
+pub struct LegacyPreferenceTarget {
+    pub(crate) revision: String,
     start_in_tray: bool,
     preview_fps: u8,
+    pub(crate) rollback: Option<LegacyPreferenceRollback>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyRollbackReceipt {
+    revision: String,
+    startup: Option<bool>,
+}
+
+pub(crate) fn apply_legacy_rollback(
+    app: &AppHandle,
+    reviewed: &str,
+    confirmed: bool,
+) -> UiResult<Option<LegacyRollbackReceipt>> {
+    let expected = reviewed.parse::<u64>().map_err(|_| "设置版本无效。")?;
+    let state = app.state::<Chrome>();
+    let mut runtime = state.runtime()?;
+    let Some((preferences, startup)) =
+        runtime
+            .preferences
+            .plan_legacy_rollback(expected, runtime.revision, confirmed)?
+    else {
+        return Ok(None);
+    };
+    runtime.ensure_editable()?;
+    let revision = app
+        .state::<Project>()
+        .workspace
+        .save_capture_control_preferences(expected, &preferences)
+        .map_err(|error| error.to_string())?;
+    runtime.preferences = preferences;
+    runtime.revision = revision;
+    drop(runtime);
+    changed(app);
+    Ok(Some(LegacyRollbackReceipt {
+        revision: revision.to_string(),
+        startup,
+    }))
 }
 
 pub(crate) fn apply_legacy_preferences(
@@ -842,6 +989,49 @@ pub fn release(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_rollback_restores_previous_values_and_provenance_with_unaffected_edits() {
+        let first = LegacySettingsSource {
+            archive: "document-0001.json".into(),
+            sha256: "a".repeat(64),
+            schema_version: 5,
+        };
+        let second = LegacySettingsSource {
+            archive: "document-0002.json".into(),
+            sha256: "b".repeat(64),
+            schema_version: 6,
+        };
+        let mut preferences = Preferences::default();
+        preferences.adopt_legacy_values(&first, Some(false), Some(1));
+        preferences.adopt_legacy_values(&second, Some(true), Some(5));
+        preferences.minimize_to_tray = true;
+        let installed = preferences.clone();
+        assert!(
+            preferences
+                .plan_legacy_rollback(3, 3, false)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(preferences, installed);
+        assert!(preferences.plan_legacy_rollback(2, 3, true).is_err());
+        assert_eq!(preferences, installed);
+        let (restored, startup) = preferences
+            .plan_legacy_rollback(3, 3, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(startup, Some(false));
+        assert!(!restored.start_in_tray);
+        assert_eq!(restored.preview_fps, 1);
+        assert!(restored.minimize_to_tray);
+        assert_eq!(restored.bindings(), installed.bindings());
+        assert_eq!(restored.legacy_sources.startup.as_ref(), Some(&first));
+        assert_eq!(restored.legacy_sources.preview_rate.as_ref(), Some(&first));
+        assert!(restored.legacy_rollback.is_none());
+
+        preferences.legacy_sources.startup = None;
+        assert!(preferences.plan_legacy_rollback(4, 4, true).is_err());
+    }
 
     #[test]
     fn legacy_preference_values_preserve_existing_shortcuts_and_minimize_policy() {
