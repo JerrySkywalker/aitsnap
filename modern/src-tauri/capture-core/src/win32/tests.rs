@@ -125,3 +125,61 @@ fn synthetic_hwnd_gdi_crops_and_converts_exact_pixels() {
     drop(hwnd);
     assert_eq!(unsafe { IsWindow(window_id) }, 0);
 }
+
+#[test]
+#[ignore = "opt-in Win32 test using only initialized application-owned memory surfaces"]
+fn clipped_gdi_transfer_retains_only_selected_pixels_and_exact_bgra_conversion() {
+    let source = Surface::new(
+        ptr::null_mut(),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 4,
+        },
+    )
+    .unwrap();
+    let memory = unsafe { slice::from_raw_parts_mut(source.bits.as_ptr(), source.len) };
+    for (index, pixel) in memory.chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(&[197, 50 + (index / 8) as u8, 20 + (index % 8) as u8, 42]);
+    }
+
+    let bounds = Rect {
+        x: -21,
+        y: -12,
+        width: 6,
+        height: 3,
+    };
+    let clips = [
+        Rect {
+            x: -21,
+            y: -12,
+            width: 2,
+            height: 2,
+        },
+        Rect {
+            x: -17,
+            y: -11,
+            width: 2,
+            height: 2,
+        },
+        Rect {
+            x: -20,
+            y: -12,
+            width: 1,
+            height: 1,
+        },
+    ];
+    let frame = copy_clipped_from_dc(source.dc.0, 1, 1, bounds, clips, SRCCOPY).unwrap();
+    assert_eq!(frame.rect(), bounds);
+    for (index, pixel) in frame.rgba().chunks_exact(4).enumerate() {
+        let x = index % 6;
+        let y = index / 6;
+        let expected = if (x < 2 && y < 2) || (x >= 4 && y >= 1) {
+            [21 + x as u8, 51 + y as u8, 197, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        assert_eq!(pixel, expected, "pixel ({x}, {y})");
+    }
+}

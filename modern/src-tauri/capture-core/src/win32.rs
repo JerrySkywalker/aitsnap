@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{CaptureError, Display, Rect, RgbaFrame, capture_with, clipboard_dib};
+use super::{
+    CaptureError, Display, Rect, RgbaFrame, batch::capture_batch_with, capture_with, clipboard_dib,
+};
 use std::{
     ffi::c_void,
     mem::size_of,
@@ -11,11 +13,12 @@ use windows_sys::{
     Win32::{
         Foundation::{GetLastError, GlobalFree, HGLOBAL, HWND, LPARAM, RECT, SetLastError},
         Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-            CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW,
-            DeleteDC, DeleteObject, EnumDisplayDevicesW, EnumDisplayMonitors, GdiFlush, GetDC,
-            GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONULL,
-            MONITORINFOEXW, MonitorFromWindow, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CombineRgn,
+            CreateCompatibleDC, CreateDIBSection, CreateRectRgn, DIB_RGB_COLORS,
+            DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICEW, DeleteDC, DeleteObject,
+            EnumDisplayDevicesW, EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP,
+            HDC, HGDIOBJ, HMONITOR, HRGN, MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromWindow,
+            NULLREGION, RGN_OR, ROP_CODE, ReleaseDC, SRCCOPY, SelectClipRgn, SelectObject,
         },
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
@@ -421,6 +424,18 @@ fn copy_from_dc(
     mode: ROP_CODE,
 ) -> Result<RgbaFrame, CaptureError> {
     let target = Surface::new(source, rect)?;
+    blit_to(&target, source, source_x, source_y, rect, mode)?;
+    target.into_frame(rect)
+}
+
+fn blit_to(
+    target: &Surface,
+    source: HDC,
+    source_x: i32,
+    source_y: i32,
+    rect: Rect,
+    mode: ROP_CODE,
+) -> Result<(), CaptureError> {
     if unsafe {
         BitBlt(
             target.dc.0,
@@ -440,7 +455,58 @@ fn copy_from_dc(
     if unsafe { GdiFlush() } == 0 {
         return Err(win32_error("GdiFlush"));
     }
-    target.into_frame(rect)
+    Ok(())
+}
+
+struct Region(HRGN);
+
+impl Region {
+    fn new(left: i32, top: i32, right: i32, bottom: i32) -> Result<Self, CaptureError> {
+        let handle = unsafe { CreateRectRgn(left, top, right, bottom) };
+        if handle.is_null() {
+            return Err(win32_error("CreateRectRgn"));
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
+}
+
+fn copy_clipped_from_dc(
+    source: HDC,
+    source_x: i32,
+    source_y: i32,
+    bounds: Rect,
+    clips: impl IntoIterator<Item = Rect>,
+    mode: ROP_CODE,
+) -> Result<RgbaFrame, CaptureError> {
+    let target = Surface::new(source, bounds)?;
+    let union = Region::new(0, 0, 0, 0)?;
+    for clip in clips {
+        // Clip coordinates are local to the bounded destination DIB.
+        let x = i64::from(clip.x) - i64::from(bounds.x);
+        let y = i64::from(clip.y) - i64::from(bounds.y);
+        let right = x + i64::from(clip.width);
+        let bottom = y + i64::from(clip.height);
+        if x < 0 || y < 0 || right > i64::from(bounds.width) || bottom > i64::from(bounds.height) {
+            return Err(CaptureError::InvalidRect);
+        }
+        let piece = Region::new(x as i32, y as i32, right as i32, bottom as i32)?;
+        if unsafe { CombineRgn(union.0, union.0, piece.0, RGN_OR) } <= NULLREGION {
+            return Err(win32_error("CombineRgn"));
+        }
+    }
+    // BitBlt clips at the destination. Pixels between the selected clips
+    // remain untouched in this application-owned surface.
+    if unsafe { SelectClipRgn(target.dc.0, union.0) } <= NULLREGION {
+        return Err(win32_error("SelectClipRgn"));
+    }
+    blit_to(&target, source, source_x, source_y, bounds, mode)?;
+    target.into_frame(bounds)
 }
 
 pub(super) fn capture(rect: Rect, expected: Option<&[Display]>) -> Result<RgbaFrame, CaptureError> {
@@ -456,6 +522,31 @@ pub(super) fn capture(rect: Rect, expected: Option<&[Display]>) -> Result<RgbaFr
         },
     )
 }
+
+pub(super) fn capture_batch(
+    rects: &[Rect],
+    expected: &[Display],
+) -> Result<Vec<RgbaFrame>, CaptureError> {
+    let _coordinates = PhysicalCoordinates::enter()?;
+    capture_batch_with(
+        rects,
+        expected,
+        require_interactive_desktop,
+        enumerate_displays,
+        |area| {
+            let screen = ScreenDc::open()?;
+            copy_clipped_from_dc(
+                screen.0,
+                area.bounds.x,
+                area.bounds.y,
+                area.bounds,
+                area.crops.iter().map(|crop| crop.rect),
+                SRCCOPY | CAPTUREBLT,
+            )
+        },
+    )
+}
+
 struct HiddenWindow(HWND);
 
 impl HiddenWindow {

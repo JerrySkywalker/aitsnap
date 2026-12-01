@@ -3,10 +3,13 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+#[cfg(any(windows, test))]
+mod batch;
 #[cfg(windows)]
 mod win32;
 
 pub const MAX_PIXELS: usize = 16_777_216;
+pub const MAX_BATCH_REGIONS: usize = 64;
 const BYTES_PER_PIXEL: usize = 4;
 
 /// A half-open rectangle in signed physical virtual-desktop coordinates.
@@ -77,7 +80,10 @@ fn selecting_on_an_old_or_reconnected_display_snapshot_fails_closed() {
         primary: false,
     };
     let first = layout.update(vec![display.clone()]).unwrap();
-    assert_eq!(layout.for_selection(first).unwrap(), &[display.clone()]);
+    assert_eq!(
+        layout.for_selection(first).unwrap(),
+        std::slice::from_ref(&display)
+    );
     assert_eq!(layout.update(vec![display.clone()]).unwrap(), first);
 
     let empty = layout.update(Vec::new()).unwrap();
@@ -131,6 +137,7 @@ impl RgbaFrame {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureError {
     InvalidRect,
+    BatchRegionLimit,
     PixelLimit,
     PixelLengthMismatch,
     NoDisplays,
@@ -147,6 +154,10 @@ impl fmt::Display for CaptureError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidRect => formatter.write_str("Select a nonempty physical-pixel rectangle."),
+            Self::BatchRegionLimit => write!(
+                formatter,
+                "Select at most {MAX_BATCH_REGIONS} capture regions."
+            ),
             Self::PixelLimit => write!(formatter, "Selection exceeds {MAX_PIXELS} pixels."),
             Self::PixelLengthMismatch => {
                 formatter.write_str("RGBA length does not match the rectangle.")
@@ -199,6 +210,46 @@ pub fn capture_rect_checked(
     capture(rect, Some(displayed_layout))
 }
 
+/// Captures explicitly authorized rectangles against a single displayed topology.
+///
+/// Returns one frame per selection in input order, including duplicates. Each
+/// contributing display is read through a union clip, using additional bounded
+/// transfers if a sparse footprint cannot fit one surface. The combined output
+/// is limited to [MAX_PIXELS] pixels across at most [MAX_BATCH_REGIONS] regions.
+/// The host obtains user confirmation before calling. Pass the unmodified
+/// [displays] snapshot. No frames are returned on failure.
+pub fn capture_rects_checked(
+    rects: &[Rect],
+    displayed_layout: &[Display],
+) -> Result<Vec<RgbaFrame>, CaptureError> {
+    validate_batch_rects(rects)?;
+    #[cfg(windows)]
+    return win32::capture_batch(rects, displayed_layout);
+
+    #[cfg(not(windows))]
+    {
+        let _ = displayed_layout;
+        Err(CaptureError::UnsupportedPlatform)
+    }
+}
+
+fn validate_batch_rects(rects: &[Rect]) -> Result<(), CaptureError> {
+    if rects.is_empty() {
+        return Err(CaptureError::InvalidRect);
+    }
+    if rects.len() > MAX_BATCH_REGIONS {
+        return Err(CaptureError::BatchRegionLimit);
+    }
+    let mut bytes = 0;
+    for &rect in rects {
+        bytes += rect.byte_len()?;
+        if bytes > MAX_PIXELS * BYTES_PER_PIXEL {
+            return Err(CaptureError::PixelLimit);
+        }
+    }
+    Ok(())
+}
+
 fn capture(rect: Rect, expected: Option<&[Display]>) -> Result<RgbaFrame, CaptureError> {
     rect.byte_len()?;
     #[cfg(windows)]
@@ -230,6 +281,37 @@ struct Edges {
     top: i64,
     right: i64,
     bottom: i64,
+}
+
+#[cfg(any(windows, test))]
+impl Edges {
+    fn intersection(self, other: Self) -> Option<Self> {
+        let clipped = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (clipped.left < clipped.right && clipped.top < clipped.bottom).then_some(clipped)
+    }
+
+    fn bounding(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    fn rect(self) -> Rect {
+        Rect {
+            x: self.left as i32,
+            y: self.top as i32,
+            width: (self.right - self.left) as u32,
+            height: (self.bottom - self.top) as u32,
+        }
+    }
 }
 
 impl Rect {
@@ -275,18 +357,30 @@ fn capture_with(
     read_displays: impl Fn() -> Result<Vec<Display>, CaptureError>,
     acquire: impl FnOnce(Rect) -> Result<RgbaFrame, CaptureError>,
 ) -> Result<RgbaFrame, CaptureError> {
+    guarded_capture(expected, require_interactive, read_displays, |observed| {
+        verify_coverage(rect, observed)?;
+        acquire(rect)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn guarded_capture<T>(
+    expected: Option<&[Display]>,
+    require_interactive: impl Fn() -> Result<(), CaptureError>,
+    read_displays: impl Fn() -> Result<Vec<Display>, CaptureError>,
+    capture: impl FnOnce(&[Display]) -> Result<T, CaptureError>,
+) -> Result<T, CaptureError> {
     require_interactive()?;
     let observed = read_displays()?;
     if expected.is_some_and(|layout| layout != observed.as_slice()) {
         return Err(CaptureError::DisplayLayoutChanged);
     }
-    verify_coverage(rect, &observed)?;
-    let frame = acquire(rect)?;
+    let result = capture(&observed)?;
     require_interactive()?;
     if read_displays()? != observed {
         return Err(CaptureError::DisplayLayoutChanged);
     }
-    Ok(frame)
+    Ok(result)
 }
 
 #[cfg(any(windows, test))]
@@ -295,14 +389,7 @@ fn verify_coverage(rect: Rect, displays: &[Display]) -> Result<(), CaptureError>
     let mut intersections = Vec::new();
     let mut boundaries = vec![region.top, region.bottom];
     for display in displays {
-        let monitor = display.bounds.edges()?;
-        let clipped = Edges {
-            left: region.left.max(monitor.left),
-            top: region.top.max(monitor.top),
-            right: region.right.min(monitor.right),
-            bottom: region.bottom.min(monitor.bottom),
-        };
-        if clipped.left < clipped.right && clipped.top < clipped.bottom {
+        if let Some(clipped) = region.intersection(display.bounds.edges()?) {
             boundaries.extend([clipped.top, clipped.bottom]);
             intersections.push(clipped);
         }
