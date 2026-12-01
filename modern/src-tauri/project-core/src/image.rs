@@ -279,6 +279,10 @@ impl Canvas {
         Ok(())
     }
 
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.pixels
+    }
+
     pub fn png(&self) -> Result<Vec<u8>, ProjectError> {
         encode(self.width, self.height, &self.pixels)
     }

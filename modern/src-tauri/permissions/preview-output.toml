@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "snap-scene-output"
+description = "Read frames from this app’s scene output."
+commands.allow = ["read_scene_output"]
+
+[[permission]]
+identifier = "snap-region-output"
+description = "Read and stop the authorized region in the isolated output."
+commands.allow = ["region_output_info", "read_live_preview", "stop_live_preview"]

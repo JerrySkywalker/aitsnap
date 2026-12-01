@@ -60,7 +60,7 @@ fn selected_scene(
 
 fn color(text: &str) -> Result<[u8; 4], ProjectError> {
     let mut result = [0, 0, 0, 255];
-    for (position, pair) in text[1..].as_bytes().chunks_exact(2).enumerate() {
+    for (position, pair) in text.as_bytes()[1..].chunks_exact(2).enumerate() {
         let octet = std::str::from_utf8(pair)
             .ok()
             .and_then(|text| u8::from_str_radix(text, 16).ok())

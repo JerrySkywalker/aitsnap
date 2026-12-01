@@ -3,6 +3,7 @@
 
 mod batch;
 mod hotkey;
+mod output;
 mod preview;
 
 #[cfg(windows)]
@@ -21,7 +22,7 @@ use aitsnap_capture_core::{
 };
 use aitsnap_project_core::{Asset, ExportReceipt, Scene, SceneRevision, Workspace};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -46,6 +47,7 @@ struct Project {
     latest: Mutex<Option<LatestCapture>>,
     clipboard_copy: Mutex<()>,
     preview: Mutex<preview::LivePreview>,
+    scene_output: Mutex<output::SceneOutput>,
     hotkey: Mutex<Option<hotkey::Hotkey>>,
 }
 
@@ -63,12 +65,35 @@ fn with_hidden_workbench<T>(
     window: &WebviewWindow,
     capture: impl FnOnce() -> UiResult<T>,
 ) -> UiResult<T> {
-    window.hide().map_err(|_| "无法隐藏截图工作台。")?;
+    let mut candidates = Vec::new();
+    for surface in window.app_handle().webview_windows().into_values() {
+        if surface.is_visible().map_err(|_| "无法核对预览窗口状态。")?
+            && !surface
+                .is_minimized()
+                .map_err(|_| "无法核对预览窗口状态。")?
+        {
+            candidates.push(surface);
+        }
+    }
+    let mut hidden: Vec<WebviewWindow> = Vec::new();
+    for surface in candidates {
+        if surface.hide().is_err() {
+            for previous in hidden {
+                let _ = previous.show();
+            }
+            return Err("无法隐藏 AITSnap 窗口。".into());
+        }
+        hidden.push(surface);
+    }
     std::thread::sleep(Duration::from_millis(160));
     let result = capture();
-    window
-        .show()
-        .map_err(|_| "已尝试恢复截图工作台，但窗口不可用。")?;
+    let mut restored = true;
+    for surface in hidden {
+        restored &= surface.show().is_ok();
+    }
+    if !restored {
+        return Err("已尝试恢复 AITSnap 窗口，但其中一个窗口不可用。".into());
+    }
     result
 }
 
@@ -200,6 +225,27 @@ async fn capture_selected(
     .await
 }
 
+fn confirm_clipboard_copy(
+    window: &WebviewWindow,
+    image: &RgbaFrame,
+    subject: &str,
+) -> UiResult<()> {
+    let dimensions = image.rect();
+    let answer = MessageDialog::new()
+        .set_parent(window)
+        .set_title("确认复制图像")
+        .set_description(format!(
+            "将{}（{} × {} 像素）写入本机剪贴板。",
+            subject, dimensions.width, dimensions.height
+        ))
+        .set_buttons(MessageButtons::YesNo)
+        .show();
+    if answer != MessageDialogResult::Yes {
+        return Err("已取消复制。".into());
+    }
+    copy_to_clipboard(image).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn copy_latest_capture(
     app: AppHandle,
@@ -220,17 +266,64 @@ async fn copy_latest_capture(
             .filter(|capture| capture.id == capture_id)
             .map(|capture| Arc::clone(&capture.frame))
             .ok_or("最新截图已经变化。请刷新后重新确认。")?;
-        let answer = MessageDialog::new()
-            .set_parent(&window)
-            .set_title("确认复制截图")
-            .set_description("将本次截图写入本机剪贴板。")
-            .set_buttons(MessageButtons::YesNo)
-            .show();
-        if answer != MessageDialogResult::Yes {
-            return Err("已取消复制。".into());
-        }
+        confirm_clipboard_copy(&window, &image, "本次截图")
+    })
+    .await
+}
 
-        copy_to_clipboard(&image).map_err(|error| error.to_string())
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+enum ClipboardSource {
+    Original { asset_id: String },
+    Scene { scene: Scene },
+}
+
+#[tauri::command]
+async fn copy_workspace_image(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: ClipboardSource,
+) -> UiResult<()> {
+    background(move || {
+        let state = app.state::<Project>();
+        let _operation = state
+            .clipboard_copy
+            .try_lock()
+            .map_err(|_| "已有剪贴板操作正在进行。")?;
+        let (width, height, pixels, subject) = match source {
+            ClipboardSource::Original { asset_id } => {
+                let (asset, pixels) = state
+                    .workspace
+                    .original_rgba(&asset_id)
+                    .map_err(|e| e.to_string())?;
+                (asset.width, asset.height, pixels, "所选原图")
+            }
+            ClipboardSource::Scene { scene } => {
+                let pixels = state
+                    .workspace
+                    .render_scene_rgba(&scene)
+                    .map_err(|e| e.to_string())?;
+                (scene.width, scene.height, pixels, "当前场景")
+            }
+        };
+        // The immutable frame is prepared before consent. No later UI change
+        // can swap the original or rendered scene that was presented here.
+        let image = RgbaFrame::from_rgba(
+            Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            pixels,
+        )
+        .map_err(|error| error.to_string())?;
+        confirm_clipboard_copy(&window, &image, subject)
     })
     .await
 }
@@ -399,6 +492,7 @@ fn main() {
                 latest: Mutex::new(None),
                 clipboard_copy: Mutex::new(()),
                 preview: Mutex::new(preview::LivePreview::default()),
+                scene_output: Mutex::new(output::SceneOutput::default()),
                 hotkey: Mutex::new(shortcut),
             });
             Ok(())
@@ -409,12 +503,17 @@ fn main() {
             preview::start_live_preview,
             preview::read_live_preview,
             preview::stop_live_preview,
+            preview::region_output_info,
+            output::open_scene_output,
+            output::update_scene_output,
+            output::read_scene_output,
             capture_selected,
             batch::capture_batch,
             batch::capture_profiles,
             batch::save_capture_profile,
             batch::open_capture_profile,
             copy_latest_capture,
+            copy_workspace_image,
             asset_entries,
             thumbnail,
             render_preview,

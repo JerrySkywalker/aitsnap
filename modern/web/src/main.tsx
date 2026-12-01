@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
+import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
 import {
   defaultLayerOptions, fitLayer, groupSelection, isLayerLocked, placeSelection,
   record, redo, resizeLayer, toggleSelection, undo, units,
@@ -130,6 +131,34 @@ function App() {
   const [status,setStatus]=useState('读取本机显示器和工作区…');
   const [busy,setBusy]=useState(false);
   const [regionEpoch,setRegionEpoch]=useState(0);
+  const [outputOpen, setOutputOpen] = useState(false);
+  const publishedScene = useRef<Scene | null>(null);
+  const publishInFlight = useRef(false);
+
+  useEffect(() => {
+    if (!outputOpen || busy || !scene.layers.length || publishedScene.current === scene) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const publish = async () => {
+      if (publishInFlight.current) {
+        timer = setTimeout(() => void publish(), 350);
+        return;
+      }
+      publishInFlight.current = true;
+      try {
+        const stillOpen = await invoke<boolean>('update_scene_output', {scene});
+        if (!live) return;
+        if (stillOpen) publishedScene.current = scene;
+        else setOutputOpen(false);
+      } catch (error) {
+        if (live) setStatus(message(error));
+      } finally {
+        publishInFlight.current = false;
+      }
+    };
+    timer = setTimeout(() => void publish(), 350);
+    return () => { live = false; clearTimeout(timer); };
+  }, [scene, outputOpen, busy]);
 
   const refresh=useCallback(async (resetRegion:boolean) => {
     const [next, files] = await Promise.all([invoke<CaptureOptions>('capture_options'),invoke<Asset[]>('asset_entries')]);
@@ -237,6 +266,11 @@ function App() {
         <CaptureBatchPane rect={region} selectionEpoch={regionEpoch} layoutEpoch={options.layoutEpoch}
           context={context} disabled={busy} onAssetsSaved={()=>refresh(false)}/>
         <h2>原图</h2>
+        <button type="button" disabled={busy || !asset} onClick={() => void run(async () => {
+          if (!asset) return;
+          await invoke('copy_workspace_image', {source: {kind: 'original', assetId: asset.id}});
+          setStatus('所选原图已复制到剪贴板。');
+        })}>复制所选原图</button>
         <div className="assets">{assets.length ? assets.map(entry=>
           <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>
             {entry.context||'截图'} · {entry.width} × {entry.height}
@@ -331,6 +365,16 @@ function App() {
         </li>;})}</ol>
         <div className="actions">
           <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>
+          <button type="button" disabled={busy || !layers.length} onClick={() => void run(async () => {
+            await invoke('open_scene_output', {scene});
+            publishedScene.current = scene;
+            setOutputOpen(true);
+            setStatus('已打开独立场景预览。');
+          })}>独立场景预览</button>
+          <button type="button" disabled={busy || !layers.length} onClick={() => void run(async () => {
+            await invoke('copy_workspace_image', {source: {kind: 'scene', scene}});
+            setStatus('当前合成场景已复制到剪贴板。');
+          })}>复制当前场景</button>
           <button type="button" className="primary" disabled={busy||!layers.length} onClick={save}>导出 PNG</button>
         </div>
         <div className="scene-history">
@@ -354,4 +398,8 @@ function App() {
 }
 
 const root=document.getElementById('app');
-if(root) createRoot(root).render(<App/>);
+const output = new URLSearchParams(window.location.search).get('output');
+if (root) {
+  const page = output === 'scene-output' ? <SceneOutputWindow/> : output === 'region-output' ? <RegionOutputWindow/> : <App/>;
+  createRoot(root).render(page);
+}

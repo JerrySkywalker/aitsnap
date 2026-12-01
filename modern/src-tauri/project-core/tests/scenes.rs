@@ -321,6 +321,13 @@ fn editable_layers_crop_rotate_and_distinguish_integrity_from_missing() {
     // The chosen background fills only the pixels left empty by the image.
     scene.background = Some(BLUE);
     scene.layers[0].options.group_id = Some(2);
+    let (decoded_source, original) = workspace.original_rgba(&source.id).unwrap();
+    assert_eq!(decoded_source, source);
+    assert_eq!(original, pixels);
+    assert_eq!(
+        workspace.render_scene_rgba(&scene).unwrap(),
+        [GREEN, BLUE, WHITE, BLUE].concat()
+    );
     let with_background = workspace.save_scene("grouped", scene.clone()).unwrap();
     assert_eq!(workspace.load_scene(&with_background.id).unwrap(), scene);
     assert_eq!(

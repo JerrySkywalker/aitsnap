@@ -3,7 +3,9 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 
 export type CaptureRect = { x:number; y:number; width:number; height:number };
-type Active = { id:number; rect:CaptureRect; epoch:number };
+type Rate = 'low' | 'standard' | 'smooth';
+const interval: Record<Rate, number> = {low: 1000, standard: 500, smooth: 200};
+type Active = { id:number; rect:CaptureRect; epoch:number; rate:Rate };
 
 export function LiveCapturePreview({rect, epoch, disabled}: {
   rect:CaptureRect;
@@ -13,6 +15,8 @@ export function LiveCapturePreview({rect, epoch, disabled}: {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [preview,setPreview] = useState<Active|null>(null);
   const [starting,setStarting] = useState(false);
+  const [rate,setRate] = useState<Rate>('standard');
+  const [detached,setDetached] = useState(false);
   const [status,setStatus] = useState('');
   const current = preview?.rect === rect && preview.epoch === epoch;
   const stop = () => setPreview(null);
@@ -43,7 +47,7 @@ export function LiveCapturePreview({rect, epoch, disabled}: {
           if (!context) throw new Error('Preview canvas unavailable');
           context.putImageData(new ImageData(new Uint8ClampedArray(pixels),width,height),0,0);
         }
-        timer = setTimeout(()=>void draw(),500);
+        timer = setTimeout(()=>void draw(), interval[preview.rate]);
       } catch (error) {
         if (!live) return;
         setStatus(typeof error==='string'?error:'实时预览当前不可用。');
@@ -64,8 +68,9 @@ export function LiveCapturePreview({rect, epoch, disabled}: {
     setStarting(true);
     setStatus('');
     try {
-      const id = await invoke<number|null>('start_live_preview',{rect,layoutEpoch:epoch});
-      if (id!==null) setPreview({id,rect,epoch});
+      const id = await invoke<number|null>('start_live_preview',{rect,layoutEpoch:epoch,rate,detached});
+      if (id!==null && detached) setStatus('已打开独立区域预览。');
+      else if (id!==null) setPreview({id,rect,epoch,rate});
     } catch (error) {
       setStatus(typeof error==='string'?error:'实时预览当前不可用。');
     } finally {
@@ -77,7 +82,17 @@ export function LiveCapturePreview({rect, epoch, disabled}: {
     {current&&preview ? <>
       <button type="button" onClick={stop}>停止实时预览</button>
       <canvas ref={canvas} width={preview.rect.width} height={preview.rect.height} aria-label="所选区域实时预览"/>
-    </> : <button type="button" disabled={disabled||starting} onClick={()=>void start()}>实时预览所选区域</button>}
+    </> : <>
+      <label>预览速度<select value={rate} disabled={disabled || starting}
+        onChange={event => setRate(event.target.value as Rate)}>
+        <option value="low">低速 · 1 帧/秒</option>
+        <option value="standard">标准 · 2 帧/秒</option>
+        <option value="smooth">流畅 · 5 帧/秒</option>
+      </select></label>
+      <label className="check"><input type="checkbox" checked={detached} disabled={disabled || starting}
+        onChange={event => setDetached(event.target.checked)}/>在独立窗口预览</label>
+      <button type="button" disabled={disabled||starting} onClick={()=>void start()}>实时预览所选区域</button>
+    </>}
     {status&&<p role="status">{status}</p>}
   </div>;
 }

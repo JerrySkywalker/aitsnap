@@ -474,7 +474,7 @@ fn read_names(
         let length = u32::from_le_bytes(entry[name_len..name_len + 4].try_into().unwrap()) as usize;
         let boundary = if step == 0 { entry.len() } else { step };
         if length == 0
-            || length % 2 != 0
+            || length & 1 != 0
             || boundary > entry.len()
             || boundary < filename
             || length > boundary - filename

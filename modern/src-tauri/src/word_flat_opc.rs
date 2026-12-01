@@ -590,9 +590,7 @@ fn read_content_types(bytes: &[u8]) -> Result<ContentTypes, ()> {
                     return Err(());
                 }
             }
-            Event::Text(space) if space.xml_content(XmlVersion::Implicit1_0).trim().is_empty() => {
-                ()
-            }
+            Event::Text(space) if space.xml_content(XmlVersion::Implicit1_0).trim().is_empty() => {}
             Event::Comment(_) => (),
             Event::Eof if closed => return Ok(types),
             _ => return Err(()),

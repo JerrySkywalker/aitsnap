@@ -259,8 +259,24 @@ impl Workspace {
         output.png()
     }
 
+    /// Read a verified original as a single bounded RGBA frame.
+    pub fn original_rgba(&self, id: &str) -> Result<(Asset, Vec<u8>), ProjectError> {
+        let (asset, png) = self.read_original(id)?;
+        let pixels = image::decode(asset.width, asset.height, &png)?;
+        Ok((asset, pixels))
+    }
+
     /// Render layers back to front over the selected background or transparent pixels.
     pub fn render_png(&self, scene: &Scene) -> Result<Vec<u8>, ProjectError> {
+        self.render_canvas(scene)?.png()
+    }
+
+    /// Render the same pixels as the PNG export without encoding them again.
+    pub fn render_scene_rgba(&self, scene: &Scene) -> Result<Vec<u8>, ProjectError> {
+        Ok(self.render_canvas(scene)?.into_rgba())
+    }
+
+    fn render_canvas(&self, scene: &Scene) -> Result<image::Canvas, ProjectError> {
         check_scene(scene)?;
 
         let mut output = image::Canvas::new(scene.width, scene.height)?;
@@ -301,7 +317,7 @@ impl Workspace {
             };
             output.draw_layer(Some(&source), layer)?;
         }
-        output.png()
+        Ok(output)
     }
 
     /// Publish a new PNG to an explicitly chosen absolute local file, refusing replacement.

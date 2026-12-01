@@ -59,3 +59,6 @@ footer { border-top:1px solid #3e536b; padding:10px 20px; color:#cadef0; min-hei
 
 .word-report { grid-column:1/-1; }
 .word-report small { overflow-wrap:anywhere; }
+
+.output-window { display: grid; min-height: 100vh; place-items: center; padding: 12px; }
+.output-window img, .output-window canvas { max-width: 100%; max-height: calc(100vh - 24px); object-fit: contain; }
