@@ -3,21 +3,13 @@
 use super::{ImportReceipt, InputKind, MAX_DOCUMENT_BYTES, MAX_INPUTS, contracts::Settings};
 use crate::{
     ProjectError, Workspace,
-    capture_profiles::{CaptureProfile, CaptureRegion},
+    capture_profiles::{CaptureProfile, CaptureRegion, LegacySettingsSource},
     is_id, storage,
 };
 use aitsnap_capture_core::{Display, Rect};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsStr;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LegacySettingsSource {
-    pub archive: String,
-    pub sha256: String,
-    pub schema_version: u32,
-}
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

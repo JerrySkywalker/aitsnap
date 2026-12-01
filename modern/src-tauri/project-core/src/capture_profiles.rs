@@ -46,10 +46,19 @@ pub struct CaptureProfileRevision {
     pub saved_at_unix_ms: u64,
 }
 
+/// Original settings identity stored with an imported immutable capture profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LegacySettingsSource {
+    pub archive: String,
+    pub sha256: String,
+    pub schema_version: u32,
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LegacyProfileOrigin {
-    source: crate::legacy::LegacySettingsSource,
+    source: LegacySettingsSource,
     profile_index: usize,
 }
 
@@ -241,9 +250,10 @@ impl Workspace {
     }
 
     /// Materialize a reviewed legacy profile as an inactive Modern revision.
+    #[cfg(feature = "legacy-import")]
     pub fn save_legacy_capture_profile(
         &self,
-        source: &crate::legacy::LegacySettingsSource,
+        source: &LegacySettingsSource,
         index: usize,
         displays: Vec<Display>,
     ) -> Result<CaptureProfileRevision, ProjectError> {

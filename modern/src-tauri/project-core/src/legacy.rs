@@ -6,8 +6,9 @@ mod context;
 mod contracts;
 mod renderer;
 mod settings;
+pub use crate::capture_profiles::LegacySettingsSource;
 pub use renderer::{LegacyRenderReceipt, render_legacy_scene};
-pub use settings::{LegacyProfilePreview, LegacySettingsPreview, LegacySettingsSource};
+pub use settings::{LegacyProfilePreview, LegacySettingsPreview};
 
 use crate::{MAX_EDGE, MAX_PNG_BYTES, ProjectError, Workspace, image, new_id, storage, timestamp};
 use contracts::{Artifact, Batch, Scene, Settings};
