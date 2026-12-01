@@ -22,3 +22,8 @@ From this directory, run `npm --prefix web ci`, then `npm --prefix web run build
 Code and sample names come from this public repository and its own new implementation. Apache-2.0 applies to AITSnap source. React, Tauri and the locked transitive packages retain their respective licenses. [AITSnap License](../LICENSE)
 
 The candidate requires a supported Windows WebView2 runtime provisioned separately. Win7 SP1 x86/x64 continues with the Qt5 route. Windows Insiders evidence, stable Windows, physical DPI/monitor changes, Explorer restart, Word compatibility, installer tests and signature each have their own verification scope. [Microsoft WebView2 support](https://learn.microsoft.com/microsoft-edge/webview2/) · [Tauri Windows install options](https://v2.tauri.app/distribute/windows-installer/)
+## Word reports / Word 报告
+
+Queue original images and rendered scenes, then select a local DOCX to create or append. Word automation uses the installed Windows Office application. Capture and PNG export remain available without Office. An append preserves the original in a same-folder recovery copy. An uncertain job can inspect the saved marker through the native file dialog without replaying insertion. [Full version of this guide in the source tree](WORD-REPORTS.md)
+
+原图和场景快照可按顺序加入报告，在原生对话框中选择本机 DOCX。Word 报告需要已安装的 Windows Word，截图和 PNG 导出独立可用。追加会在原目录保留恢复副本。报告状态不确定时可重新选择同一文档，只读核对已保存标记。[源码目录中的完整操作说明](WORD-REPORTS.md)
