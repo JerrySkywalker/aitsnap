@@ -9,6 +9,7 @@ commands.allow = [
   "stop_live_preview",
   "capture_selected",
   "capture_batch",
+  "capture_batch_history",
   "capture_profiles",
   "save_capture_profile",
   "open_capture_profile",

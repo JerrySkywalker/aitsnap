@@ -8,7 +8,10 @@ type Route = 'save'|'copy'|'save_and_copy';
 type Revision = { id:string; name:string; savedAtUnixMs:number };
 type OpenProfile = { profile:{regions:Region[]}; matchesCurrentLayout:boolean };
 type RegionResult = { name:string; asset:{id:string}|null; copied:boolean; saveError:string|null; copyError:string|null };
-type Result = { captureDurationMs:number; regions:RegionResult[] };
+type Result = { batchId:string; receiptError:string|null; captureDurationMs:number; regions:RegionResult[] };
+type History = { id:string; requestedAtUnixMs:number; route:Route; regionCount:number; status:'captured'|'failed'|'interrupted'; saved:number; copied:boolean };
+const historyLabels = {captured:'已处理',failed:'捕获失败',interrupted:'尚无完成记录'};
+const routeLabels = {save:'保存',copy:'复制',save_and_copy:'保存和复制'};
 const errorText = (error:unknown) => typeof error === 'string'?error:'采集批次操作失败。';
 
 export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, onAssetsSaved}: {
@@ -27,6 +30,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
   const [route,setRoute]=useState<Route>('save');
   const [copyIndex,setCopyIndex]=useState<number|null>(null);
   const [result,setResult]=useState<Result|null>(null);
+  const [history,setHistory]=useState<History[]>([]);
   const [notice,setNotice]=useState('');
   const [working,setWorking]=useState(false);
   const calibrated=confirmedLayout===layoutEpoch && layoutEpoch>0;
@@ -88,13 +92,18 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     setNotice(next.matchesCurrentLayout?'已载入采集配置。':'显示布局已变化。请核对每个区域的物理坐标，再确认使用当前布局。');
   });
 
+  const refreshHistory = async () => {
+    setHistory(await invoke<History[]>('capture_batch_history'));
+  };
+
   const capture=()=>void run(async()=>{
     setResult(null);
     const next=await invoke<Result|null>('capture_batch',{request:{regions,context,layoutEpoch,copyIndex,route}});
     if(!next){setNotice('已取消采集批次。');return;}
     setResult(next);
-    setNotice('采集批次处理完毕。');
+    setNotice(next.receiptError ? '输出已处理，批次记录未完成。' + next.receiptError : '采集批次处理完毕。');
     if(next.regions.some(item=>item.asset))await onAssetsSaved();
+    await refreshHistory();
   });
 
   return <details className="capture-batch">
@@ -130,6 +139,15 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     <button type="button" className="primary"
       disabled={busy||!calibrated||!regions.some(region=>region.enabled)||(copies&&(copyIndex===null||!regions[copyIndex]?.enabled))}
       onClick={capture}>采集启用区域</button>
+
+    <details className="capture-batch-history">
+      <summary>批次记录</summary>
+      <button type="button" disabled={busy} onClick={() => void run(refreshHistory)}>读取本机批次记录</button>
+      {history.length > 0 && <ol>{history.map(item => <li key={item.id}>
+        {new Date(item.requestedAtUnixMs).toLocaleString()} · {routeLabels[item.route]} · {item.regionCount} 个区域 · {historyLabels[item.status]}
+        {item.status === 'captured' && <span> · 保存 {item.saved}{item.copied ? ' · 已复制' : ''}</span>}
+      </li>)}</ol>}
+    </details>
 
     <label>采集配置名称<input disabled={busy} maxLength={128} value={profileName}
       onChange={event=>setProfileName(event.target.value)}/></label>

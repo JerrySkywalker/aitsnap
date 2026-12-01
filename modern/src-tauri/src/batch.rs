@@ -2,7 +2,10 @@
 
 use crate::{LatestCapture, Project, UiResult, background, with_hidden_workbench};
 use aitsnap_capture_core::{capture_rects_checked, copy_to_clipboard};
-use aitsnap_project_core::{Asset, CaptureProfile, CaptureProfileRevision, CaptureRegion};
+use aitsnap_project_core::{
+    Asset, CaptureBatchFrame, CaptureBatchRoute as Route, CaptureBatchSummary, CaptureProfile,
+    CaptureProfileRevision, CaptureRegion,
+};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
@@ -10,29 +13,11 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 
 const MAX_BATCH_REGIONS: usize = 16;
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Route {
-    Save,
-    Copy,
-    SaveAndCopy,
-}
-
-impl Route {
-    fn saves(self) -> bool {
-        matches!(self, Self::Save | Self::SaveAndCopy)
-    }
-
-    fn copies(self) -> bool {
-        matches!(self, Self::Copy | Self::SaveAndCopy)
-    }
-
-    fn consent_label(self) -> &'static str {
-        match self {
-            Self::Save => "保存原图",
-            Self::Copy => "复制一张原图",
-            Self::SaveAndCopy => "保存原图并复制一张",
-        }
+fn consent_label(route: Route) -> &'static str {
+    match route {
+        Route::Save => "保存原图",
+        Route::Copy => "复制一张原图",
+        Route::SaveAndCopy => "保存原图并复制一张",
     }
 }
 
@@ -59,6 +44,8 @@ struct RegionResult {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchResult {
+    batch_id: String,
+    receipt_error: Option<String>,
     capture_duration_ms: u64,
     regions: Vec<RegionResult>,
 }
@@ -134,8 +121,8 @@ pub async fn capture_batch(
             .map(|(_, region)| region.rect)
             .collect::<Vec<_>>();
         let mut description = format!(
-            "{}。请核对每个所选屏幕区域。\n",
-            request.route.consent_label()
+            "{}。请核对每个所选屏幕区域。本机批次记录保留区域位置、摘要和处理结果。\n",
+            consent_label(request.route)
         );
         use std::fmt::Write as _;
         for (index, region) in &selection {
@@ -166,7 +153,23 @@ pub async fn capture_batch(
             return Ok(None);
         }
 
-        let (frames, capture_duration_ms) = with_hidden_workbench(&window, || {
+        let selected = CaptureProfile {
+            regions: selection
+                .iter()
+                .map(|(_, region)| (**region).clone())
+                .collect(),
+            displays: layout.clone(),
+        };
+        let copy_region = selection
+            .iter()
+            .position(|(index, _)| Some(*index) == request.copy_index)
+            .filter(|_| request.route.copies());
+        let receipt = state
+            .workspace
+            .begin_capture_batch(selected, request.route, copy_region, &request.context)
+            .map_err(|error| error.to_string())?;
+        let batch_id = receipt.id().to_owned();
+        let captured = with_hidden_workbench(&window, || {
             let start = Instant::now();
             let frames =
                 capture_rects_checked(&rects, &layout).map_err(|error| error.to_string())?;
@@ -174,12 +177,23 @@ pub async fn capture_batch(
                 frames,
                 u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             ))
-        })?;
-        if frames.len() != selection.len() {
-            return Err("截图区域与返回数据不一致。".into());
-        }
+        });
+        let (frames, capture_duration_ms) = match captured {
+            Ok((frames, duration)) if frames.len() == selection.len() => (frames, duration),
+            failure => {
+                let message = failure
+                    .err()
+                    .unwrap_or_else(|| "截图区域与返回数据不一致。".into());
+                return Err(match receipt.fail() {
+                    Ok(()) => message,
+                    Err(error) => format!("{} 批次记录未完成。{}", message, error),
+                });
+            }
+        };
+        let mut lineage = Vec::with_capacity(selection.len());
         let mut outcomes = Vec::with_capacity(selection.len());
         for ((index, region), frame) in selection.into_iter().zip(frames) {
+            let mut trace = CaptureBatchFrame::captured(frame.rgba());
             let mut outcome = RegionResult {
                 name: region.name.trim().to_owned(),
                 asset: None,
@@ -214,12 +228,32 @@ pub async fn capture_batch(
                     Err(error) => outcome.save_error = Some(error.to_string()),
                 }
             }
+            trace.copied = outcome.copied;
+            trace.asset_id = outcome.asset.as_ref().map(|asset| asset.id.clone());
+            lineage.push(trace);
             outcomes.push(outcome);
         }
+        let receipt_error = receipt
+            .complete(capture_duration_ms, lineage)
+            .err()
+            .map(|error| error.to_string());
         Ok(Some(BatchResult {
+            batch_id,
+            receipt_error,
             capture_duration_ms,
             regions: outcomes,
         }))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn capture_batch_history(app: AppHandle) -> UiResult<Vec<CaptureBatchSummary>> {
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .recent_capture_batches()
+            .map_err(|error| error.to_string())
     })
     .await
 }

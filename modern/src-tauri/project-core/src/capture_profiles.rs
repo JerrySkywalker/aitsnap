@@ -117,7 +117,7 @@ fn covered(region: Edges, displays: &[Edges]) -> bool {
     })
 }
 
-fn validate(profile: &CaptureProfile) -> Result<(), ProjectError> {
+pub(super) fn validate(profile: &CaptureProfile) -> Result<(), ProjectError> {
     if !(1..=MAX_DISPLAYS).contains(&profile.displays.len()) {
         return Err(ProjectError::Invalid(
             "capture profile display count is invalid",

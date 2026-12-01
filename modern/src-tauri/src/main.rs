@@ -509,6 +509,7 @@ fn main() {
             output::read_scene_output,
             capture_selected,
             batch::capture_batch,
+            batch::capture_batch_history,
             batch::capture_profiles,
             batch::save_capture_profile,
             batch::open_capture_profile,
