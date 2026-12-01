@@ -42,7 +42,7 @@ impl StaAdapter {
         // Keep staging pinned for IPC. This handle drops before private cleanup.
         let stage = ReportScratch::open(temporary.path()).map_err(|_| ())?;
         stage
-            .publish(word_worker::DOCUMENT, document)
+            .publish(word_worker::INPUT_DOCUMENT, document)
             .map_err(|_| ())?;
         let mut proof = Vec::with_capacity(images.len());
         for (index, item) in images.iter().enumerate() {
@@ -76,9 +76,14 @@ impl StaAdapter {
             return Ok(Invocation::Failed(response.outcome));
         }
         let digest = response.document_sha256.ok_or(())?;
-        let output = stage
-            .read(word_worker::DOCUMENT, word_worker::DOCUMENT_BYTES)
-            .map_err(|_| ())?;
+        let name = if operation == Operation::Publish {
+            word_worker::OUTPUT_DOCUMENT
+        } else {
+            word_worker::INPUT_DOCUMENT
+        };
+        let pinned = stage.pin_read_only(name).map_err(|_| ())?;
+        let output =
+            ReportScratch::read_pinned(&pinned, word_worker::DOCUMENT_BYTES).map_err(|_| ())?;
         if report_digest(&output) != digest
             || (operation == Operation::Publish) == (request.document_sha256 == digest)
         {
@@ -116,6 +121,10 @@ fn preflight_file_error(error: ProjectError) -> WordPreflightFailure {
 }
 
 impl WordAdapter for StaAdapter {
+    fn defers_publication(&self) -> bool {
+        true
+    }
+
     fn preflight(&mut self, job: &ReportJob) -> Result<(), WordPreflightFailure> {
         let held = job.reserve_destination().map_err(preflight_file_error)?;
         let original = held.original_bytes().map_err(preflight_file_error)?;
@@ -138,19 +147,37 @@ impl WordAdapter for StaAdapter {
         let failed = WordMutationFailure::Unverified;
         // Keep the selected original exclusive while the child works on its
         // disposable copy. Word never receives that original path or handle.
-        let held = prepared.job.reserve_destination().map_err(|_| failed)?;
-        let original = held.original_bytes().map_err(|_| failed)?;
-        let document = Self::document(original).map_err(|_| failed)?;
-        let Invocation::Verified { digest, document } = self
-            .invoke(prepared.job, &document, Operation::Publish, prepared.items)
-            .map_err(|_| failed)?
-        else {
-            return Err(failed);
-        };
+        let before = WordMutationFailure::BeforePublication;
+        let held = prepared
+            .job
+            .reserve_destination()
+            .map_err(|error| before(preflight_file_error(error)))?;
+        let original = held
+            .original_bytes()
+            .map_err(|error| before(preflight_file_error(error)))?;
+        let document = Self::document(original)
+            .map_err(|_| before(WordPreflightFailure::UnsupportedTarget))?;
+        let (digest, document) =
+            match self.invoke(prepared.job, &document, Operation::Publish, prepared.items) {
+                Ok(Invocation::Verified { digest, document }) => (digest, document),
+                Ok(Invocation::Failed(Outcome::Busy)) => {
+                    return Err(before(WordPreflightFailure::Busy));
+                }
+                Ok(Invocation::Failed(Outcome::Unavailable)) => {
+                    return Err(before(WordPreflightFailure::Unavailable));
+                }
+                Ok(Invocation::Failed(Outcome::Unsupported)) => {
+                    return Err(before(WordPreflightFailure::UnsupportedTarget));
+                }
+                _ => return Err(failed),
+            };
         // A crash after publication can only upgrade from this exact digest,
         // plus a fresh read-only Word marker inspection.
+        let publication = held
+            .prepare_publication(&document)
+            .map_err(|error| before(preflight_file_error(error)))?;
         prepared.record_output(&digest).map_err(|_| failed)?;
-        held.publish(&document).map_err(|_| failed)?;
+        publication.publish().map_err(|_| failed)?;
         Ok(WordCommit {
             marker: prepared.marker.into(),
             document_sha256: digest,
@@ -184,24 +211,12 @@ fn daily_date(name: &str) -> Option<&str> {
 }
 
 fn choose(window: &WebviewWindow, title: &str, mode: ReportMode, default: &str) -> Option<PathBuf> {
-    choose_at(window, title, mode, default, None)
-}
-
-fn choose_at(
-    window: &WebviewWindow,
-    title: &str,
-    mode: ReportMode,
-    default: &str,
-    parent: Option<&Path>,
-) -> Option<PathBuf> {
-    let mut dialog = FileDialog::new()
+    let dialog = FileDialog::new()
         .set_parent(window)
         .set_title(title)
         .add_filter("Word 文档", &["docx"])
         .set_file_name(default);
-    if let Some(parent) = parent {
-        dialog = dialog.set_directory(parent);
-    }
+
     match mode {
         ReportMode::Append => dialog.pick_file(),
         ReportMode::Create => dialog.save_file(),
@@ -338,13 +353,7 @@ pub async fn report_enqueue(
             .as_deref()
             .or(daily_name.as_deref())
             .unwrap_or("AITSnap.docx");
-        let Some(path) = choose_at(
-            &window,
-            "选择本机 Word 报告",
-            mode,
-            name,
-            known_target.and_then(Path::parent),
-        ) else {
+        let Some(path) = choose(&window, "选择本机 Word 报告", mode, name) else {
             return Ok(None);
         };
         let job = match date {
@@ -432,6 +441,45 @@ pub async fn report_inspect(
                     scratch_parent: queue.staging_parent(),
                 },
             )
+            .map(row)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn report_restore(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> UiResult<Option<ReportRow>> {
+    background(move || {
+        let queue = queue(&app)?;
+        let status = queue.status(&id).map_err(|error| error.to_string())?;
+        if status.state != ReportState::Uncertain {
+            return Err("只有待核对的报告可以恢复原件。".into());
+        }
+        let Some(chosen) = choose(
+            &window,
+            "选择排队时的原 DOCX 路径",
+            ReportMode::Create,
+            &file_label(&status.job.target),
+        ) else {
+            return Ok(None);
+        };
+        if !confirm(
+            &window,
+            "确认恢复 Word 原件",
+            format!(
+                "目标：{}。只会在目标名空缺时恢复已核验的原件，或核对已在原处的原件。",
+                file_label(&chosen)
+            ),
+        ) {
+            return Ok(None);
+        }
+        queue
+            .restore_original(&id, &chosen)
             .map(row)
             .map(Some)
             .map_err(|error| error.to_string())

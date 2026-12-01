@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 
 type Asset = {id:string; context:string};
 type Scene = {width:number; height:number; layers:{assetId:string; x:number; y:number; width:number; height:number}[]};
-type ReportState = 'QUEUED' | 'PREPARED' | 'COMMITTED' | 'UNCERTAIN' | 'CANCELLED';
+type ReportState = 'QUEUED' | 'PREPARED' | 'COMMITTED' | 'UNCERTAIN' | 'CANCELLED' | 'ROLLED_BACK';
 type Mode = 'create' | 'append';
 type Layout = 'inline' | 'table';
 type Source = {kind:'original'; assetId:string; caption:string} | {kind:'composite'; scene:Scene; caption:string};
@@ -14,7 +14,7 @@ type Report = {
   id:string; state:ReportState; fileName:string; itemCount:number; mode:Mode;
   createdAtUnixMs:number; backupName:string|null; archived:boolean;
 };
-const stateText:Record<ReportState,string> = {QUEUED:'排队中', PREPARED:'处理中', COMMITTED:'已保存并核对', UNCERTAIN:'待核对', CANCELLED:'已取消'};
+const stateText:Record<ReportState,string> = {QUEUED:'排队中', PREPARED:'处理中', COMMITTED:'已保存并核对', UNCERTAIN:'待核对', CANCELLED:'已取消', ROLLED_BACK:'已核验原件或空目标'};
 const errorMessage = (error:unknown) => typeof error === 'string' ? error : '本机 Word 报告操作失败。';
 
 function dailyName() {
@@ -80,6 +80,11 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
     setStatus(result?result.fileName+' · '+stateText[result.state]+'。':'已取消。');
   });
 
+  const restore=(report:Report)=>void run(async()=>{
+    const result=await invoke<Report|null>('report_restore',{id:report.id});
+    await refresh();
+    setStatus(result?result.fileName+' · '+stateText[result.state]+'。':'已取消。');
+  });
   const disposition=(report:Report,archive:boolean)=>void run(async()=>{
     const confirmed=await invoke<boolean>('report_disposition',{id:report.id,archive});
     if(confirmed){
@@ -134,9 +139,11 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
             <button type="button" disabled={busy} onClick={()=>execute(report)}>
               {report.state==='QUEUED'?'执行报告':'只读核对'}
             </button>}
+          {report.state==='UNCERTAIN'&&<button type="button" disabled={busy}
+            onClick={()=>restore(report)}>核验并恢复原件</button>}
           {report.state==='QUEUED'&&<button type="button" disabled={busy}
             onClick={()=>disposition(report,false)}>取消排队</button>}
-          {!report.archived&&(report.state==='COMMITTED'||report.state==='CANCELLED')&&
+          {!report.archived&&(report.state==='COMMITTED'||report.state==='CANCELLED'||report.state==='ROLLED_BACK')&&
             <button type="button" disabled={busy} onClick={()=>disposition(report,true)}>归档记录</button>}
           {report.archived&&<span>已归档</span>}
         </div>

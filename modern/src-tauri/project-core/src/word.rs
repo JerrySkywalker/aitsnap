@@ -8,6 +8,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs::{File, TryLockError},
     io,
@@ -22,7 +23,9 @@ const MAX_REPORT_ITEMS: usize = 16;
 const MAX_REPORT_PNG_BYTES: usize = 96 * 1024 * 1024;
 
 #[cfg(windows)]
-pub use crate::storage::report_target::{ReportBinding, ReportDestination, ReportScratch};
+pub use crate::storage::report_target::{
+    ReportBinding, ReportDestination, ReportPublication, ReportScratch,
+};
 
 /// Digest used for the host's staging protocol and durable output proof.
 pub fn report_digest(bytes: &[u8]) -> String {
@@ -81,6 +84,7 @@ pub enum ReportState {
     Uncertain,
     Cancelled,
     Archived,
+    RolledBack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +164,7 @@ pub struct PreparedReport<'a> {
     pub marker: &'a str,
     pub items: &'a [PreparedImage],
     journal: &'a storage::Directory,
+    deferred_publication: bool,
 }
 
 impl PreparedReport<'_> {
@@ -167,13 +172,25 @@ impl PreparedReport<'_> {
     /// Recovery requires these exact saved bytes as well as a Word marker readback.
     pub fn record_output(&self, document_sha256: &str) -> Result<(), ProjectError> {
         validate_id(document_sha256)?;
-        self.journal.publish_json(
-            output_name(&self.job.id),
-            &WordCommit {
-                marker: self.marker.into(),
-                document_sha256: document_sha256.into(),
-            },
-        )
+        let proof = WordCommit {
+            marker: self.marker.into(),
+            document_sha256: document_sha256.into(),
+        };
+        if self.deferred_publication {
+            self.journal.publish_json(
+                event_name(&self.job.id, ReportState::Prepared),
+                &Event {
+                    job_id: self.job.id.clone(),
+                    state: ReportState::Prepared,
+                    marker: self.marker.into(),
+                    commit: None,
+                    recovered: false,
+                    publication_proof: Some(proof),
+                },
+            )
+        } else {
+            self.journal.publish_json(output_name(&self.job.id), &proof)
+        }
     }
 }
 
@@ -186,6 +203,7 @@ pub enum WordPreflightFailure {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WordMutationFailure {
+    BeforePublication(WordPreflightFailure),
     Unverified,
 }
 
@@ -196,6 +214,12 @@ pub enum WordMutationFailure {
 /// success only after saving and reading the marker back from the document.
 /// Each invocation must be bounded. Any failure after PREPARED is uncertain.
 pub trait WordAdapter {
+    /// A staging adapter must call record_output immediately before accessing
+    /// the destination for publication. The worker only edits private copies.
+    fn defers_publication(&self) -> bool {
+        false
+    }
+
     fn preflight(&mut self, job: &ReportJob) -> Result<(), WordPreflightFailure>;
     fn save_and_verify(
         &mut self,
@@ -227,6 +251,14 @@ struct Event {
     commit: Option<WordCommit>,
     #[serde(default, skip_serializing_if = "is_false")]
     recovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_proof: Option<WordCommit>,
+}
+
+struct DailyTarget {
+    first: ReportJob,
+    mode: ReportMode,
+    predecessor: Option<WordCommit>,
 }
 
 impl ReportQueue {
@@ -291,38 +323,35 @@ impl ReportQueue {
         let _guard = self.lock()?;
         Ok(self
             .daily_target_unlocked(date)?
-            .map(|(base, mode)| (base.target, mode)))
+            .map(|route| (route.first.target, route.mode)))
     }
 
-    fn daily_target_unlocked(
-        &self,
-        date: &str,
-    ) -> Result<Option<(ReportJob, ReportMode)>, ProjectError> {
+    fn daily_target_unlocked(&self, date: &str) -> Result<Option<DailyTarget>, ProjectError> {
         let entries = self.list_unlocked()?;
         let mut reports = entries
-            .into_iter()
+            .iter()
             .filter(|status| status.job.daily_date.as_deref() == Some(date));
         let Some(first) = reports.next() else {
             return Ok(None);
         };
-        let mut mode = match first.state {
-            ReportState::Committed => ReportMode::Append,
-            ReportState::Cancelled => first.job.mode,
-            _ => {
-                return Err(ProjectError::Conflict(
-                    "settle the previous report for this date before queuing another",
-                ));
-            }
-        };
-        for status in reports {
+        let mut inputs = HashSet::new();
+        let mut commits = Vec::new();
+        for status in std::iter::once(first).chain(reports) {
             if !storage::same_local_path(&status.job.target, &first.job.target) {
                 return Err(ProjectError::Integrity(
                     "daily report journal has conflicting targets",
                 ));
             }
             match status.state {
-                ReportState::Committed => mode = ReportMode::Append,
-                ReportState::Cancelled => (),
+                ReportState::Committed => {
+                    if let Some(input) = &status.job.original_target_sha256 {
+                        inputs.insert(input.as_str());
+                    }
+                    commits.push(status.commit.as_ref().ok_or(ProjectError::Integrity(
+                        "daily report commit has no output digest",
+                    ))?);
+                }
+                ReportState::Cancelled | ReportState::RolledBack => (),
                 _ => {
                     return Err(ProjectError::Conflict(
                         "settle the previous report for this date before queuing another",
@@ -330,7 +359,26 @@ impl ReportQueue {
                 }
             }
         }
-        Ok(Some((first.job, mode)))
+        let mut heads = commits
+            .iter()
+            .copied()
+            .filter(|commit| !inputs.contains(commit.document_sha256.as_str()));
+        let predecessor = heads.next();
+        if heads.next().is_some() || (predecessor.is_none() && !commits.is_empty()) {
+            return Err(ProjectError::Integrity(
+                "daily report commit history has no single head",
+            ));
+        }
+        let mode = if predecessor.is_some() {
+            ReportMode::Append
+        } else {
+            first.job.mode
+        };
+        Ok(Some(DailyTarget {
+            first: first.job.clone(),
+            mode,
+            predecessor: predecessor.cloned(),
+        }))
     }
 
     fn enqueue_selected(
@@ -350,21 +398,30 @@ impl ReportQueue {
         }
         let _guard = self.lock()?;
         let selected = storage::checked_destination(target, "docx")?;
-        if let Some(date) = daily_date
-            && let Some((previous, expected)) = self.daily_target_unlocked(date)?
-        {
-            if mode != expected {
+        let route = daily_date
+            .map(|date| self.daily_target_unlocked(date))
+            .transpose()?
+            .flatten();
+        if let Some(daily) = &route {
+            if mode != daily.mode {
                 return Err(ProjectError::Conflict(
                     "daily report mode differs from the journal",
                 ));
             }
-            selected_target(&previous, target)?;
+            selected_target(&daily.first, target, true)?;
         }
         #[cfg(windows)]
         let (binding, original_target_sha256) =
             storage::report_target::snapshot_for(&selected, mode == ReportMode::Append)?;
         #[cfg(not(windows))]
         let original_target_sha256 = target_snapshot(&selected, mode)?;
+        if let Some(previous) = route.and_then(|daily| daily.predecessor)
+            && original_target_sha256.as_deref() != Some(previous.document_sha256.as_str())
+        {
+            return Err(ProjectError::Conflict(
+                "daily document does not match the last verified report",
+            ));
+        }
         let created_at_unix_ms = timestamp()?;
         let id = new_id("word-report", created_at_unix_ms);
         let mut items = Vec::with_capacity(input.len());
@@ -451,7 +508,7 @@ impl ReportQueue {
         }
         if !matches!(
             status.state,
-            ReportState::Committed | ReportState::Cancelled
+            ReportState::Committed | ReportState::Cancelled | ReportState::RolledBack
         ) {
             return Err(ProjectError::Conflict(
                 "only settled Word reports can be archived",
@@ -513,7 +570,7 @@ impl ReportQueue {
         }
         let job = status.job;
         if let Some(selection) = selection {
-            let _chosen = selected_target(&job, selection)?;
+            let _chosen = selected_target(&job, selection, true)?;
         }
         for other in self.list_unlocked()? {
             if other.state == ReportState::Uncertain
@@ -531,7 +588,10 @@ impl ReportQueue {
         adapter.preflight(&job).map_err(preflight_error)?;
         verify_target(&job, &target)?;
         let marker = marker_for(&job.id);
-        self.event(&job, ReportState::Prepared, None, false)?;
+        let deferred_publication = adapter.defers_publication();
+        if !deferred_publication {
+            self.event(&job, ReportState::Prepared, None, false)?;
+        }
         let result = adapter.save_and_verify(PreparedReport {
             job: &job,
             asset: &first.asset,
@@ -539,8 +599,30 @@ impl ReportQueue {
             marker: &marker,
             items: &items,
             journal: &self.directory,
+            deferred_publication,
         });
+        let proof = if deferred_publication {
+            let Some(event) = self.read_event(job_id, ReportState::Prepared)? else {
+                return match result {
+                    Err(WordMutationFailure::BeforePublication(reason)) => {
+                        Err(preflight_error(reason))
+                    }
+                    Err(WordMutationFailure::Unverified) => Err(ProjectError::Conflict(
+                        "Word did not prepare a verifiable result; report remains queued",
+                    )),
+                    Ok(_) => Err(ProjectError::Integrity(
+                        "Word publication was reported without a durable intent",
+                    )),
+                };
+            };
+            Some(event.publication_proof.ok_or(ProjectError::Integrity(
+                "Word publication intent has no candidate digest",
+            ))?)
+        } else {
+            None
+        };
         if let Ok(commit) = result
+            && proof.as_ref().is_none_or(|candidate| candidate == &commit)
             && valid_commit(&job, &target, &commit, &marker)
         {
             self.event(&job, ReportState::Committed, Some(commit.clone()), false)?;
@@ -577,16 +659,9 @@ impl ReportQueue {
             ));
         }
         let job = &status.job;
-        let target = selected_target(job, selection)?;
-        let proof: WordCommit = match self
-            .directory
-            .read_json(output_name(job_id), MAX_RECORD_BYTES)
-        {
-            Ok(proof) => proof,
-            Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(status);
-            }
-            Err(error) => return Err(error),
+        let target = selected_target(job, selection, false)?;
+        let Some(proof) = self.publication_proof(job_id)? else {
+            return Ok(status);
         };
         let marker = marker_for(job_id);
         if !valid_commit(job, &target, &proof, &marker) {
@@ -613,6 +688,69 @@ impl ReportQueue {
             });
         }
         Ok(status)
+    }
+
+    fn publication_proof(&self, job_id: &str) -> Result<Option<WordCommit>, ProjectError> {
+        if let Some(proof) = self
+            .read_event(job_id, ReportState::Prepared)?
+            .and_then(|intent| intent.publication_proof)
+        {
+            return Ok(Some(proof));
+        }
+        match self
+            .directory
+            .read_json(output_name(job_id), MAX_RECORD_BYTES)
+        {
+            Ok(proof) => Ok(Some(proof)),
+            Err(ProjectError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Restore only the exact original to an empty selected name, or settle an
+    /// already-restored original. No report insertion is replayed.
+    #[cfg(windows)]
+    pub fn restore_original(
+        &self,
+        job_id: &str,
+        selection: &Path,
+    ) -> Result<ReportStatus, ProjectError> {
+        let _guard = self.lock()?;
+        self.mark_interrupted()?;
+        let status = self.read_status(job_id)?;
+        if status.state != ReportState::Uncertain {
+            return Err(ProjectError::Conflict(
+                "only an uncertain publication can be restored",
+            ));
+        }
+        let job = &status.job;
+        let selected = selected_target(job, selection, true)?;
+        let proof = self
+            .publication_proof(job_id)?
+            .ok_or(ProjectError::Conflict(
+                "the previous report has no durable publication intent",
+            ))?;
+        if proof.marker != marker_for(job_id) || !is_id(&proof.document_sha256) {
+            return Err(ProjectError::Integrity(
+                "Word publication intent is invalid",
+            ));
+        }
+        let binding = job
+            .binding
+            .as_ref()
+            .ok_or(ProjectError::Integrity("Word folder binding missing"))?;
+        if let Some(expected) = &job.original_target_sha256 {
+            let backup = job
+                .backup_name()
+                .ok_or(ProjectError::Integrity("Word backup identity missing"))?;
+            storage::report_target::restore_append(&selected, binding, expected, &backup)?;
+        } else if selected.exists()? {
+            return Err(ProjectError::Conflict(
+                "Word creation target contains an existing file",
+            ));
+        }
+        self.event(job, ReportState::RolledBack, None, false)?;
+        self.read_status(job_id)
     }
 
     fn prepared_images(&self, job: &ReportJob) -> Result<Vec<PreparedImage>, ProjectError> {
@@ -730,6 +868,7 @@ impl ReportQueue {
                 marker: marker_for(&job.id),
                 commit,
                 recovered,
+                publication_proof: None,
             },
         )
     }
@@ -748,9 +887,13 @@ impl ReportQueue {
             || event.marker != marker_for(id)
             || (state == ReportState::Committed) != event.commit.is_some()
             || event.recovered && state != ReportState::Committed
-            || event.commit.as_ref().is_some_and(|commit| {
-                commit.marker != event.marker || !is_id(&commit.document_sha256)
-            })
+            || event.publication_proof.is_some() && state != ReportState::Prepared
+            || event
+                .publication_proof
+                .as_ref()
+                .into_iter()
+                .chain(event.commit.as_ref())
+                .any(|commit| commit.marker != event.marker || !is_id(&commit.document_sha256))
         {
             return Err(ProjectError::Integrity(
                 "Word report event does not match its identity",
@@ -811,6 +954,18 @@ impl ReportQueue {
         let uncertain = self.read_event(id, ReportState::Uncertain)?;
         let cancelled = self.read_event(id, ReportState::Cancelled)?.is_some();
         let archived = self.read_event(id, ReportState::Archived)?.is_some();
+        let rolled_back = self.read_event(id, ReportState::RolledBack)?.is_some();
+        if let Some(intent) = prepared
+            .as_ref()
+            .and_then(|event| event.publication_proof.as_ref())
+            && committed
+                .as_ref()
+                .is_some_and(|event| event.commit.as_ref() != Some(intent))
+        {
+            return Err(ProjectError::Integrity(
+                "Word commit differs from its publication intent",
+            ));
+        }
         let (state, commit) = match (prepared, committed, uncertain, cancelled) {
             (None, None, None, false) => (ReportState::Queued, None),
             (None, None, None, true) => (ReportState::Cancelled, None),
@@ -828,7 +983,22 @@ impl ReportQueue {
                 ));
             }
         };
-        if archived && !matches!(state, ReportState::Committed | ReportState::Cancelled) {
+        if rolled_back && state != ReportState::Uncertain {
+            return Err(ProjectError::Integrity(
+                "Word restore has no uncertain publication",
+            ));
+        }
+        let state = if rolled_back {
+            ReportState::RolledBack
+        } else {
+            state
+        };
+        if archived
+            && !matches!(
+                state,
+                ReportState::Committed | ReportState::Cancelled | ReportState::RolledBack
+            )
+        {
             return Err(ProjectError::Integrity(
                 "unsettled Word report was archived",
             ));
@@ -874,6 +1044,7 @@ fn is_false(value: &bool) -> bool {
 fn selected_target(
     job: &ReportJob,
     selection: &Path,
+    _require_binding: bool,
 ) -> Result<storage::Destination, ProjectError> {
     let selected = storage::checked_destination(selection, "docx")?;
     if !storage::same_local_path(&selected.path(), &job.target) {
@@ -883,13 +1054,18 @@ fn selected_target(
     }
     #[cfg(windows)]
     {
-        let binding = job.binding.as_ref().ok_or(ProjectError::Conflict(
-            "this previous report must be queued again with file identity",
-        ))?;
-        if !storage::report_target::same_folder(&selected, binding)? {
-            return Err(ProjectError::Conflict(
-                "selected Word folder identity changed",
-            ));
+        match job.binding.as_ref() {
+            Some(binding) if !storage::report_target::same_folder(&selected, binding)? => {
+                return Err(ProjectError::Conflict(
+                    "selected Word folder identity changed",
+                ));
+            }
+            None if _require_binding => {
+                return Err(ProjectError::Conflict(
+                    "this previous report has no verified folder identity",
+                ));
+            }
+            _ => {}
         }
     }
     Ok(selected)
@@ -924,6 +1100,7 @@ fn event_name(id: &str, state: ReportState) -> String {
         ReportState::Uncertain => "uncertain",
         ReportState::Cancelled => "cancelled",
         ReportState::Archived => "archived",
+        ReportState::RolledBack => "restored",
     };
     format!("{id}.{name}.json")
 }
