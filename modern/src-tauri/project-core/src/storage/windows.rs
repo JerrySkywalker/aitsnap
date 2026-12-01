@@ -307,6 +307,10 @@ impl Directory {
     }
 
     pub fn publish(&self, name: &OsStr, bytes: &[u8]) -> Result<(), ProjectError> {
+        self.publish_tracked(name, bytes).map(drop)
+    }
+
+    pub(crate) fn publish_tracked(&self, name: &OsStr, bytes: &[u8]) -> Result<File, ProjectError> {
         validate_component(name)?;
         let final_name = units(name)?;
         let mut stage = None;
@@ -341,7 +345,17 @@ impl Directory {
         if result.is_err() {
             discard_stage(&stage);
         }
-        result
+        result.map(|()| stage)
+    }
+
+    #[cfg(feature = "legacy-import")]
+    pub(crate) fn discard_import_file(file: &File) -> Result<(), ProjectError> {
+        mark_for_deletion(file).map_err(ProjectError::from)
+    }
+
+    #[cfg(feature = "legacy-import")]
+    pub(crate) fn discard_import_directory(&self) -> Result<(), ProjectError> {
+        mark_for_deletion(&self.handle).map_err(ProjectError::from)
     }
 }
 
@@ -526,16 +540,25 @@ fn rename_new(file: &File, directory: &File, name: &[u16]) -> Result<(), Project
 }
 
 fn discard_stage(file: &File) {
+    let _ = mark_for_deletion(file);
+}
+
+fn mark_for_deletion(file: &File) -> io::Result<()> {
     let information = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
     let mut io_status = IO_STATUS_BLOCK::default();
-    // On failure, delete only the file we created and still hold, never a path.
-    unsafe {
+    // Set disposition on the retained file or directory handle.
+    let result = unsafe {
         NtSetInformationFile(
             file.as_raw_handle(),
             &mut io_status,
             (&information as *const FILE_DISPOSITION_INFORMATION).cast(),
             size_of::<FILE_DISPOSITION_INFORMATION>() as u32,
             FileDispositionInformation,
-        );
+        )
+    };
+    if result >= 0 {
+        Ok(())
+    } else {
+        Err(nt_error(result))
     }
 }

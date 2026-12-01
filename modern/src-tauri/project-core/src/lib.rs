@@ -5,8 +5,11 @@
 mod image;
 #[cfg(feature = "legacy-import")]
 pub mod legacy;
+mod scenes;
 mod storage;
 pub mod word;
+
+pub use scenes::SceneRevision;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -130,18 +133,7 @@ impl Workspace {
         rgba: &[u8],
         context: &str,
     ) -> Result<Asset, ProjectError> {
-        check_context(context)?;
-        let png = image::encode(width, height, rgba)?;
-        let sha256 = storage::sha256(&png);
-        let created_at_unix_ms = timestamp()?;
-        let asset = Asset {
-            id: new_id(&sha256, created_at_unix_ms),
-            width,
-            height,
-            context: context.to_owned(),
-            sha256,
-            created_at_unix_ms,
-        };
+        let (asset, png) = prepare_rgba(width, height, rgba, context)?;
         self.assets
             .publish(std::ffi::OsStr::new(&format!("{}.png", asset.id)), &png)?;
         self.assets
@@ -193,21 +185,7 @@ impl Workspace {
 
     /// Render layers back to front over transparent pixels in an independent PNG.
     pub fn render_png(&self, scene: &Scene) -> Result<Vec<u8>, ProjectError> {
-        image::pixel_bytes(scene.width, scene.height)?;
-        if scene.layers.is_empty() || scene.layers.len() > MAX_LAYERS {
-            return Err(ProjectError::Invalid("scene layer count is out of range"));
-        }
-        let mut work = 0;
-        for layer in &scene.layers {
-            image::pixel_bytes(layer.width, layer.height)?;
-            validate_id(&layer.asset_id)?;
-            work += image::visible_area(scene.width, scene.height, layer);
-            if work > MAX_RENDER_WORK {
-                return Err(ProjectError::Invalid(
-                    "scene exceeds the rendering work limit",
-                ));
-            }
-        }
+        check_scene(scene)?;
 
         let mut output = image::Canvas::new(scene.width, scene.height)?;
         let mut decoded_pixels = 0;
@@ -281,6 +259,46 @@ impl Workspace {
         }
         Ok((asset, png))
     }
+}
+
+fn prepare_rgba(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    context: &str,
+) -> Result<(Asset, Vec<u8>), ProjectError> {
+    check_context(context)?;
+    let png = image::encode(width, height, rgba)?;
+    let sha256 = storage::sha256(&png);
+    let created_at_unix_ms = timestamp()?;
+    let asset = Asset {
+        id: new_id(&sha256, created_at_unix_ms),
+        width,
+        height,
+        context: context.to_owned(),
+        sha256,
+        created_at_unix_ms,
+    };
+    Ok((asset, png))
+}
+
+fn check_scene(scene: &Scene) -> Result<(), ProjectError> {
+    image::pixel_bytes(scene.width, scene.height)?;
+    if scene.layers.is_empty() || scene.layers.len() > MAX_LAYERS {
+        return Err(ProjectError::Invalid("scene layer count is out of range"));
+    }
+    let mut work = 0;
+    for layer in &scene.layers {
+        image::pixel_bytes(layer.width, layer.height)?;
+        validate_id(&layer.asset_id)?;
+        work += image::visible_area(scene.width, scene.height, layer);
+        if work > MAX_RENDER_WORK {
+            return Err(ProjectError::Invalid(
+                "scene exceeds the rendering work limit",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_context(context: &str) -> Result<(), ProjectError> {

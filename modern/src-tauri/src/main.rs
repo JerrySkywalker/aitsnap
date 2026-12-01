@@ -15,7 +15,7 @@ mod word_worker;
 use aitsnap_capture_core::{
     Display, DisplayLayout, Rect, RgbaFrame, capture_rect_checked, copy_to_clipboard, displays,
 };
-use aitsnap_project_core::{Asset, ExportReceipt, Scene, Workspace};
+use aitsnap_project_core::{Asset, ExportReceipt, Scene, SceneRevision, Workspace};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 use serde::Serialize;
 use std::{
@@ -255,6 +255,43 @@ async fn export_png(
     .await
 }
 
+#[tauri::command]
+async fn scene_history(app: AppHandle) -> UiResult<Vec<SceneRevision>> {
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .list_scenes()
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_scene_revision(
+    app: AppHandle,
+    name: String,
+    scene: Scene,
+) -> UiResult<SceneRevision> {
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .save_scene(&name, scene)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_scene_revision(app: AppHandle, id: String) -> UiResult<Scene> {
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .load_scene(&id)
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
 fn arguments() -> Result<Option<PathBuf>, std::io::Error> {
     let mut args = std::env::args_os().skip(1);
     let Some(flag) = args.next() else {
@@ -330,6 +367,9 @@ fn main() {
             thumbnail,
             render_preview,
             export_png,
+            scene_history,
+            save_scene_revision,
+            open_scene_revision,
             #[cfg(windows)]
             word_report::report_list,
             #[cfg(windows)]

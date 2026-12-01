@@ -200,3 +200,61 @@ fn rejects_unc_and_device_names_before_filesystem_access() {
         Err(ProjectError::Invalid(_))
     ));
 }
+
+#[test]
+fn saved_scene_revisions_reopen_in_order_and_reject_replaced_originals() {
+    let local = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(local.path()).unwrap();
+    let red = workspace.ingest_rgba(1, 1, &RED, "red").unwrap();
+    let green = workspace.ingest_rgba(1, 1, &GREEN, "green").unwrap();
+    let layer = |asset_id: String| Layer {
+        width: 1,
+        height: 1,
+        x: 0,
+        y: 0,
+        asset_id,
+    };
+    let scene = Scene {
+        width: 1,
+        height: 1,
+        layers: vec![layer(red.id.clone()), layer(green.id.clone())],
+    };
+    let first = workspace.save_scene("layer order", scene.clone()).unwrap();
+    let mut reversed = scene.clone();
+    reversed.layers.reverse();
+    let second = workspace
+        .save_scene("layer order", reversed.clone())
+        .unwrap();
+    assert_ne!(first.id, second.id);
+    drop(workspace);
+    let reopened = Workspace::open(local.path()).unwrap();
+    let first_scene = reopened.load_scene(&first.id).unwrap();
+    let second_scene = reopened.load_scene(&second.id).unwrap();
+    assert_eq!(first_scene, scene);
+    assert_eq!(second_scene, reversed);
+    assert_eq!(decode(&reopened.render_png(&first_scene).unwrap()).2, GREEN);
+    assert_eq!(decode(&reopened.render_png(&second_scene).unwrap()).2, RED);
+    assert_eq!(reopened.list_scenes().unwrap().len(), 2);
+    assert!(reopened.load_scene("../other").is_err());
+    assert!(reopened.save_scene(" \t", scene).is_err());
+
+    // Replace the synthetic PNG and its receipt together. The saved recipe
+    // must reject the consistent substitution.
+    let assets = local.path().join("assets");
+    let mut altered = red;
+    altered.sha256 = green.sha256;
+    fs::copy(
+        assets.join(format!("{}.png", green.id)),
+        assets.join(format!("{}.png", altered.id)),
+    )
+    .unwrap();
+    fs::write(
+        assets.join(format!("{}.json", altered.id)),
+        serde_json::to_vec(&altered).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.load_scene(&first.id),
+        Err(ProjectError::Integrity(_))
+    ));
+}

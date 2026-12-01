@@ -66,7 +66,54 @@ pub struct ArtifactReceipt {
     pub modern_sha256: Option<String>,
 }
 
-struct Staging {
+#[cfg(windows)]
+struct ImportStage {
+    root: Arc<storage::Directory>,
+    children: Vec<Arc<storage::Directory>>,
+    files: Vec<std::fs::File>,
+}
+
+#[cfg(windows)]
+impl ImportStage {
+    fn create_child(&mut self, name: &str) -> Result<Arc<storage::Directory>, ProjectError> {
+        let directory = self.root.create_import_stage(OsStr::new(name))?;
+        self.children.push(directory.clone());
+        Ok(directory)
+    }
+
+    fn publish(
+        &mut self,
+        directory: &storage::Directory,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), ProjectError> {
+        self.files
+            .push(directory.publish_tracked(OsStr::new(name), bytes)?);
+        Ok(())
+    }
+
+    fn rollback(self) -> Result<(), ProjectError> {
+        let mut first_error = None;
+        for file in self.files.into_iter().rev() {
+            if let Err(error) = storage::Directory::discard_import_file(&file) {
+                first_error.get_or_insert(error);
+            }
+        }
+        for child in self.children.into_iter().rev() {
+            if let Err(error) = child.discard_import_directory() {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Err(error) = self.root.discard_import_directory() {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(windows)]
+struct Staging<'a> {
+    staging: &'a mut ImportStage,
     workspace: Workspace,
     archive: Arc<storage::Directory>,
     receipt: ImportReceipt,
@@ -74,7 +121,8 @@ struct Staging {
     batches: HashSet<String>,
 }
 
-impl Staging {
+#[cfg(windows)]
+impl Staging<'_> {
     fn add_size(&mut self, bytes: usize) -> Result<(), ProjectError> {
         self.bytes = self
             .bytes
@@ -127,7 +175,7 @@ impl Staging {
             InputKind::ReportHistory => report_details(&raw)?,
         };
         let name = format!("document-{:04}.json", self.receipt.sources.len() + 1);
-        self.archive.publish(OsStr::new(&name), &raw)?;
+        self.staging.publish(&self.archive, &name, &raw)?;
         self.receipt.sources.push(SourceReceipt {
             kind: input.kind,
             archive: name,
@@ -210,17 +258,23 @@ impl Staging {
                 batch_id,
                 artifact.region_id.as_deref().unwrap_or_default()
             );
-            Some(self.workspace.ingest_rgba(
-                image.width(),
-                image.height(),
-                image.as_raw(),
-                &context,
-            )?)
+            let (asset, png) =
+                crate::prepare_rgba(image.width(), image.height(), image.as_raw(), &context)?;
+            let record = serde_json::to_vec(&asset)
+                .map_err(|_| ProjectError::Invalid("capture receipt cannot be encoded"))?;
+            self.staging
+                .publish(&self.workspace.assets, &format!("{}.png", asset.id), &png)?;
+            self.staging.publish(
+                &self.workspace.assets,
+                &format!("{}.json", asset.id),
+                &record,
+            )?;
+            Some(asset)
         } else {
             None
         };
-        self.archive
-            .publish(OsStr::new(&original_name), &image_bytes)?;
+        self.staging
+            .publish(&self.archive, &original_name, &image_bytes)?;
         self.receipt.artifacts.push(ArtifactReceipt {
             batch_id: batch_id.to_owned(),
             artifact_id: artifact.artifact_id.clone(),
@@ -378,7 +432,7 @@ fn decode_legacy(bytes: &[u8], codec: ImageFormat) -> Result<image_codec::RgbaIm
 }
 
 /// Build a complete workspace under a staging name and publish it without replacing another directory.
-/// A failed attempt leaves its separate staging workspace for inspection; the requested output remains unchanged.
+/// Input failure rolls back the importer-owned handles. A publication collision preserves the completed stage.
 #[cfg(windows)]
 pub fn import_new(inputs: &[Input], destination: &Path) -> Result<ImportReceipt, ProjectError> {
     if !(1..=MAX_INPUTS).contains(&inputs.len()) {
@@ -402,45 +456,65 @@ pub fn import_new(inputs: &[Input], destination: &Path) -> Result<ImportReceipt,
         ".aitsnap-import-pending-{}",
         new_id("legacy", timestamp()?)
     ));
-    let stage = parent.create_import_stage(&temporary)?;
-    let workspace = Workspace {
-        root: Arc::clone(&stage),
-        assets: stage.child(OsStr::new("assets"), true)?,
+    let mut staging = ImportStage {
+        root: parent.create_import_stage(&temporary)?,
+        children: Vec::new(),
+        files: Vec::new(),
     };
-    let archive = stage.child(OsStr::new("legacy"), true)?;
-    let mut transaction = Staging {
-        workspace,
-        archive,
-        receipt: ImportReceipt {
-            schema_version: 1,
-            sources: Vec::new(),
-            artifacts: Vec::new(),
-        },
-        bytes: 0,
-        batches: HashSet::new(),
+    let staged = (|| {
+        let workspace = Workspace {
+            root: Arc::clone(&staging.root),
+            assets: staging.create_child("assets")?,
+        };
+        let archive = staging.create_child("legacy")?;
+        let mut transaction = Staging {
+            staging: &mut staging,
+            workspace,
+            archive,
+            receipt: ImportReceipt {
+                schema_version: 1,
+                sources: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            bytes: 0,
+            batches: HashSet::new(),
+        };
+        for input in inputs {
+            transaction.import_source(input)?;
+        }
+        let bytes = serde_json::to_vec(&transaction.receipt)
+            .map_err(|_| ProjectError::Invalid("legacy receipt cannot be encoded"))?;
+        if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+            return Err(ProjectError::Invalid(
+                "legacy receipt exceeds the supported size",
+            ));
+        }
+        transaction
+            .staging
+            .publish(&transaction.archive, "receipt.json", &bytes)?;
+        Ok(transaction.receipt)
+    })();
+    let receipt = match staged {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let Err(cleanup) = staging.rollback() {
+                return Err(ProjectError::Io(std::io::Error::other(format!(
+                    "legacy import failed ({error}); inspect retained stage ({cleanup})"
+                ))));
+            }
+            return Err(error);
+        }
     };
-    for input in inputs {
-        transaction.import_source(input)?;
-    }
-    let bytes = serde_json::to_vec(&transaction.receipt)
-        .map_err(|_| ProjectError::Invalid("legacy receipt cannot be encoded"))?;
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(ProjectError::Invalid(
-            "legacy receipt exceeds the supported size",
-        ));
-    }
-    transaction
-        .archive
-        .publish(OsStr::new("receipt.json"), &bytes)?;
-    let Staging {
-        receipt,
-        workspace,
-        archive,
-        ..
-    } = transaction;
-    drop(archive);
-    drop(workspace);
-    parent.publish_import_stage(&stage, name)?;
+    let ImportStage {
+        root,
+        children,
+        files,
+    } = staging;
+    drop(files);
+    drop(children);
+    // The no-clobber rename remains relative to the retained parent. If publication
+    // fails here, preserve the complete, separately named stage for inspection.
+    parent.publish_import_stage(&root, name)?;
     Ok(receipt)
 }
 

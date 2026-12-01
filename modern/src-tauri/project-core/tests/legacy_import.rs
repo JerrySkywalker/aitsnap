@@ -256,6 +256,38 @@ fn rejects_changed_legacy_image_and_incomplete_output_never_becomes_visible() {
     assert_eq!(fs::read(&source).unwrap(), png);
     assert_eq!(fs::read(&manifest).unwrap(), old);
 
+    let good_manifest = root.join("good-batch.json");
+    let good_bytes = put(
+        &good_manifest,
+        batch("good", "batch", "image.png", &digest(&png)),
+    );
+    let later_failure = root.join("later-failure");
+    assert!(
+        import_new(
+            &[
+                Input {
+                    kind: InputKind::Batch,
+                    path: good_manifest.clone()
+                },
+                Input {
+                    kind: InputKind::Batch,
+                    path: manifest.clone()
+                },
+            ],
+            &later_failure
+        )
+        .is_err()
+    );
+    assert!(!later_failure.exists());
+    assert_eq!(fs::read(good_manifest).unwrap(), good_bytes);
+    assert!(!fs::read_dir(root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aitsnap-import-pending-")
+    }));
+
     let already = root.join("Existing");
     fs::create_dir(&already).unwrap();
     fs::write(already.join("keep.txt"), b"keep").unwrap();

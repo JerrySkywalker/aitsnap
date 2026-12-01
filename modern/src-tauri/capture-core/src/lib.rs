@@ -39,7 +39,10 @@ pub struct DisplayLayout {
 impl DisplayLayout {
     pub fn update(&mut self, current: Vec<Display>) -> Result<u32, CaptureError> {
         if current != self.displays {
-            self.epoch = self.epoch.checked_add(1).ok_or(CaptureError::DisplayLayoutChanged)?;
+            self.epoch = self
+                .epoch
+                .checked_add(1)
+                .ok_or(CaptureError::DisplayLayoutChanged)?;
             self.displays = current;
         }
         Ok(self.epoch)
@@ -63,19 +66,37 @@ fn selecting_on_an_old_or_reconnected_display_snapshot_fails_closed() {
     assert_eq!(layout.for_selection(0), Err(CaptureError::NoDisplays));
     let display = Display {
         id: "synthetic".into(),
-        bounds: Rect { x: -1920, y: 0, width: 1920, height: 1080 },
-        dpi_x: Some(144), dpi_y: Some(144), primary: false,
+        bounds: Rect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        dpi_x: Some(144),
+        dpi_y: Some(144),
+        primary: false,
     };
     let first = layout.update(vec![display.clone()]).unwrap();
     assert_eq!(layout.for_selection(first).unwrap(), &[display.clone()]);
     assert_eq!(layout.update(vec![display.clone()]).unwrap(), first);
 
     let empty = layout.update(Vec::new()).unwrap();
-    assert_eq!(layout.for_selection(first), Err(CaptureError::DisplayLayoutChanged));
+    assert_eq!(
+        layout.for_selection(first),
+        Err(CaptureError::DisplayLayoutChanged)
+    );
     assert_eq!(layout.for_selection(empty), Err(CaptureError::NoDisplays));
 
-    let reopened = layout.update(vec![Display { dpi_x: Some(192), ..display }]).unwrap();
-    assert_eq!(layout.for_selection(first), Err(CaptureError::DisplayLayoutChanged));
+    let reopened = layout
+        .update(vec![Display {
+            dpi_x: Some(192),
+            ..display
+        }])
+        .unwrap();
+    assert_eq!(
+        layout.for_selection(first),
+        Err(CaptureError::DisplayLayoutChanged)
+    );
     assert_eq!(layout.for_selection(reopened).unwrap()[0].dpi_x, Some(192));
 }
 

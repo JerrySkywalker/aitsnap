@@ -11,6 +11,7 @@ type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutAc
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
 type Layer = Rect & { assetId:string };
 type Scene = { width:number; height:number; layers:Layer[] };
+type SceneRevision = { id:string; name:string; savedAtUnixMs:number };
 type ExportReceipt = { sha256:string; bytes:number; width:number; height:number };
 const initialRect: Rect = {x:0,y:0,width:1,height:1};
 const fields: Array<[keyof Rect,string]> = [['x','X'],['y','Y'],['width','宽度'],['height','高度']];
@@ -87,7 +88,10 @@ function App() {
   const [selected,setSelected]=useState('');
   const [layers,setLayers]=useState<Layer[]>([]);
   const [canvas,setCanvas]=useState({width:1280,height:720});
-  const [view,setView]=useState<string|null>(null);
+  const [view,setView]=useState<{url:string; scene:Scene}|null>(null);
+  const [sceneName,setSceneName]=useState('');
+  const [revisions,setRevisions]=useState<SceneRevision[]>([]);
+  const [revisionId,setRevisionId]=useState('');
   const [status,setStatus]=useState('读取本机显示器和工作区…');
   const [busy,setBusy]=useState(false);
   const [regionEpoch,setRegionEpoch]=useState(0);
@@ -102,7 +106,14 @@ function App() {
     }
   },[]);
   useEffect(() => { void refresh(true).then(()=>setStatus('本机工作区已就绪。')).catch(error=>setStatus(message(error))); }, [refresh]);
-  useEffect(() => () => { if (view) URL.revokeObjectURL(view); }, [view]);
+  useEffect(() => {
+    let live=true;
+    void invoke<SceneRevision[]>('scene_history').then(history => {
+      if(live) setRevisions(history);
+    }).catch(error => { if(live) setStatus(message(error)); });
+    return () => { live=false; };
+  }, []);
+  useEffect(() => () => { if (view) URL.revokeObjectURL(view.url); }, [view]);
 
   const asset = assets.find(item => item.id === selected) ?? assets[0];
   const scene = useMemo<Scene>(()=>({...canvas,layers}),[canvas,layers]);
@@ -127,9 +138,31 @@ function App() {
     setLayers([...layers,{assetId:asset.id,x:0,y:0,
       width:Math.max(1,Math.round(asset.width*factor)),height:Math.max(1,Math.round(asset.height*factor))}]);
   };
+  const moveLayer = (index:number, offset:number) => {
+    const destination=index+offset;
+    if(destination<0||destination>=layers.length) return;
+    const updated=layers.slice();
+    [updated[index],updated[destination]]=[updated[destination],updated[index]];
+    setLayers(updated);
+  };
+  const saveRevision = () => void run(async () => {
+    const revision=await invoke<SceneRevision>('save_scene_revision',{name:sceneName,scene});
+    setRevisions(current=>[revision,...current]);
+    setRevisionId(revision.id);
+    setStatus('已保存场景版本。');
+  });
+  const openRevision = () => void run(async () => {
+    const revision=revisions.find(item=>item.id===revisionId);
+    if(!revision) return;
+    const saved=await invoke<Scene>('open_scene_revision',{id:revision.id});
+    setLayers(saved.layers);
+    setCanvas({width:saved.width,height:saved.height});
+    setSceneName(revision.name);
+    setStatus('已载入场景版本。');
+  });
   const render = () => void run(async () => {
     const png=await invoke<ArrayBuffer>('render_preview',{scene});
-    setView(URL.createObjectURL(new Blob([png],{type:'image/png'})));
+    setView({url:URL.createObjectURL(new Blob([png],{type:'image/png'})),scene});
     setStatus('预览已生成。');
   });
   const save = () => void run(async () => {
@@ -165,7 +198,7 @@ function App() {
       <section className="pane scene" aria-label="合成">
         <h2>场景合成</h2>
         <div className="preview">
-          {view ? <img src={view} alt="场景合成预览"/> : asset ? <AssetThumbnail asset={asset}/> : <span>添加原图以创建场景。</span>}
+          {view?.scene===scene ? <img src={view.url} alt="场景合成预览"/> : asset ? <AssetThumbnail asset={asset}/> : <span>添加原图以创建场景。</span>}
         </div>
         <div className="canvas">
           <label>画布宽度<input type="number" min={1} max={4096} value={canvas.width}
@@ -176,12 +209,31 @@ function App() {
             onClick={addLayer}>加入所选原图</button>
         </div>
         <ol className="layers">{layers.map((layer,index)=><li key={index}>
-          <div><strong>图层 {index+1}</strong> <button type="button" onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button></div>
+          <div><strong>图层 {index+1}</strong>
+            <div className="actions">
+              <button type="button" disabled={busy||index===0} aria-label={'图层 '+(index+1)+' 上移'} onClick={()=>moveLayer(index,-1)}>上移</button>
+              <button type="button" disabled={busy||index===layers.length-1} aria-label={'图层 '+(index+1)+' 下移'} onClick={()=>moveLayer(index,1)}>下移</button>
+              <button type="button" disabled={busy} onClick={()=>setLayers(layers.filter((_,i)=>i!==index))}>移除图层</button>
+            </div>
+          </div>
           <NumericRect value={layer} change={rect=>setLayers(layers.map((current,i)=>i===index?{...current,...rect}:current))}/>
         </li>)}</ol>
         <div className="actions">
           <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>
           <button type="button" className="primary" disabled={busy||!layers.length} onClick={save}>导出 PNG</button>
+        </div>
+        <div className="scene-history">
+          <label>场景名称<input maxLength={128} value={sceneName} disabled={busy} onChange={event=>setSceneName(event.target.value)}/></label>
+          <button type="button" disabled={busy||!layers.length||!sceneName.trim()} onClick={saveRevision}>保存场景版本</button>
+          {revisions.length>0&&<>
+            <label>已保存场景<select disabled={busy} value={revisionId} onChange={event=>setRevisionId(event.target.value)}>
+              <option value="">选择一个版本</option>
+              {revisions.map(revision=><option key={revision.id} value={revision.id}>
+                {revision.name} · {new Date(revision.savedAtUnixMs).toLocaleString()}
+              </option>)}
+            </select></label>
+            <button type="button" disabled={busy||!revisionId} onClick={openRevision}>载入场景版本</button>
+          </>}
         </div>
       </section>
       <WordReportPane asset={asset} scene={scene}/>
