@@ -133,34 +133,43 @@ function App() {
   const [busy,setBusy]=useState(false);
   const [regionEpoch,setRegionEpoch]=useState(0);
   const [controlSelection,setControlSelection]=useState<ControlSelection|null>(null);
-  const [outputOpen, setOutputOpen] = useState(false);
-  const publishedScene = useRef<Scene | null>(null);
+  const [outputSession, setOutputSession] = useState<{generation: number} | null>(null);
+  const activeOutput = useRef<{session: {generation: number}; published: Scene} | null>(null);
   const publishInFlight = useRef(false);
 
   useEffect(() => {
-    if (!outputOpen || busy || !scene.layers.length || publishedScene.current === scene) return;
+    const output = activeOutput.current;
+    if (!output || output.session !== outputSession || busy ||
+        !scene.layers.length || output.published === scene) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
+    const current = () => live && activeOutput.current === output;
     const publish = async () => {
+      if (!current()) return;
       if (publishInFlight.current) {
         timer = setTimeout(() => void publish(), 350);
         return;
       }
       publishInFlight.current = true;
       try {
-        const stillOpen = await invoke<boolean>('update_scene_output', {scene});
-        if (!live) return;
-        if (stillOpen) publishedScene.current = scene;
-        else setOutputOpen(false);
+        const stillOpen = await invoke<boolean>('update_scene_output', {
+          generation: output.session.generation, scene,
+        });
+        if (!current()) return;
+        if (stillOpen) output.published = scene;
+        else {
+          activeOutput.current = null;
+          setOutputSession(session => session === output.session ? null : session);
+        }
       } catch (error) {
-        if (live) setStatus(message(error));
+        if (current()) setStatus(message(error));
       } finally {
         publishInFlight.current = false;
       }
     };
     timer = setTimeout(() => void publish(), 350);
     return () => { live = false; clearTimeout(timer); };
-  }, [scene, outputOpen, busy]);
+  }, [scene, outputSession, busy]);
 
   const refresh=useCallback(async (resetRegion:boolean) => {
     const [next, files] = await Promise.all([invoke<CaptureOptions>('capture_options'),invoke<Asset[]>('asset_entries')]);
@@ -363,9 +372,10 @@ function App() {
         <div className="actions">
           <button type="button" disabled={busy||!layers.length} onClick={render}>生成合成预览</button>
           <button type="button" disabled={busy || !layers.length} onClick={() => void run(async () => {
-            await invoke('open_scene_output', {scene});
-            publishedScene.current = scene;
-            setOutputOpen(true);
+            const generation = await invoke<number>('open_scene_output', {scene});
+            const session = {generation};
+            activeOutput.current = {session, published: scene};
+            setOutputSession(session);
             setStatus('已打开独立场景预览。');
           })}>独立场景预览</button>
           <button type="button" disabled={busy || !layers.length} onClick={() => void run(async () => {

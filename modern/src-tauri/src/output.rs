@@ -30,8 +30,12 @@ impl SceneOutput {
         Ok(generation)
     }
 
+    fn accepts(&self, generation: u32) -> bool {
+        self.generation == Some(generation)
+    }
+
     fn update(&mut self, generation: u32, png: Vec<u8>) -> UiResult<bool> {
-        if self.generation != Some(generation) {
+        if !self.accepts(generation) {
             return Ok(false);
         }
         self.publish(png)?;
@@ -39,7 +43,7 @@ impl SceneOutput {
     }
 
     fn clear(&mut self, generation: u32) {
-        if self.generation == Some(generation) {
+        if self.accepts(generation) {
             self.generation = None;
             self.png = None;
         }
@@ -79,6 +83,16 @@ pub(crate) fn create_window(
     Ok(viewer)
 }
 
+fn accepts_pending_update(
+    output: &std::sync::Mutex<SceneOutput>,
+    generation: u32,
+) -> UiResult<bool> {
+    Ok(output
+        .lock()
+        .map_err(|_| "场景预览不可用。")?
+        .accepts(generation))
+}
+
 fn render(state: &Project, scene: &Scene) -> UiResult<Vec<u8>> {
     if u64::from(scene.width) * u64::from(scene.height) > MAX_OUTPUT_PIXELS {
         return Err("独立场景预览限 2,097,152 像素。可另行导出大图。".into());
@@ -94,7 +108,7 @@ pub async fn open_scene_output(
     app: AppHandle,
     window: WebviewWindow,
     scene: Scene,
-) -> UiResult<()> {
+) -> UiResult<u32> {
     background(move || {
         if window.label() != "main" {
             return Err("仅工作台可打开预览窗口。".into());
@@ -106,13 +120,15 @@ pub async fn open_scene_output(
             .map_err(|_| "已有截图操作正在进行。")?;
         let png = render(&state, &scene)?;
         if let Some(viewer) = app.get_webview_window(SCENE_OUTPUT) {
-            {
+            let generation = {
                 let mut output = state.scene_output.lock().map_err(|_| "场景预览不可用。")?;
                 let generation = output.generation.ok_or("场景预览正在关闭。")?;
                 output.update(generation, png)?;
-            }
+                generation
+            };
             viewer.show().map_err(|_| "无法显示场景预览。")?;
-            return viewer.set_focus().map_err(|_| "无法激活场景预览。".into());
+            viewer.set_focus().map_err(|_| "无法激活场景预览。")?;
+            return Ok(generation);
         }
         let viewer = create_window(&app, &window, SCENE_OUTPUT, "AITSnap 场景预览")?;
         let generation = match state.scene_output.lock() {
@@ -143,7 +159,7 @@ pub async fn open_scene_output(
             let _ = viewer.close();
             return Err("无法显示场景预览。".into());
         }
-        Ok(())
+        Ok(generation)
     })
     .await
 }
@@ -152,6 +168,7 @@ pub async fn open_scene_output(
 pub async fn update_scene_output(
     app: AppHandle,
     window: WebviewWindow,
+    generation: u32,
     scene: Scene,
 ) -> UiResult<bool> {
     background(move || {
@@ -159,15 +176,9 @@ pub async fn update_scene_output(
             return Err("仅工作台可更新场景预览。".into());
         }
         let state = app.state::<Project>();
-        let generation = state
-            .scene_output
-            .lock()
-            .map_err(|_| "场景预览不可用。")?
-            .generation;
-        let Some(generation) = generation else {
-            return Ok(false);
-        };
-        if app.get_webview_window(SCENE_OUTPUT).is_none() {
+        if !accepts_pending_update(&state.scene_output, generation)?
+            || app.get_webview_window(SCENE_OUTPUT).is_none()
+        {
             return Ok(false);
         }
         let _capture = state
@@ -201,6 +212,26 @@ pub async fn read_scene_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_update_keeps_its_submitted_generation_through_worker_entry() {
+        let output = std::sync::Mutex::new(SceneOutput::default());
+        let submitted = output.lock().unwrap().open(vec![1]).unwrap();
+        assert!(accepts_pending_update(&output, submitted).unwrap());
+
+        // Submit for the first viewer, but allow close and reopen before its
+        // blocking worker starts. The submitted token must remain unchanged.
+        output.lock().unwrap().clear(submitted);
+        assert!(!accepts_pending_update(&output, submitted).unwrap());
+        let replacement = output.lock().unwrap().open(vec![2]).unwrap();
+        assert_ne!(submitted, replacement);
+        assert!(!accepts_pending_update(&output, submitted).unwrap());
+        assert!(accepts_pending_update(&output, replacement).unwrap());
+        assert_eq!(
+            output.lock().unwrap().frame(0).unwrap(),
+            vec![2, 0, 0, 0, 2]
+        );
+    }
 
     #[test]
     fn frames_are_generation_bound_and_returned_only_when_changed() {
