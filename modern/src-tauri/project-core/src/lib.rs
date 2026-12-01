@@ -3,6 +3,8 @@
 //! Bounded local capture storage and scene rendering for AITSnap Modern.
 
 mod image;
+#[cfg(feature = "legacy-import")]
+pub mod legacy;
 mod storage;
 pub mod word;
 

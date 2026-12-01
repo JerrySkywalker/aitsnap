@@ -4,12 +4,16 @@
 mod hotkey;
 
 use aitsnap_capture_core::{
-    Display, Rect, RgbaFrame, capture_rect_checked, copy_to_clipboard, displays,
+    Display, DisplayLayout, Rect, RgbaFrame, capture_rect_checked, copy_to_clipboard, displays,
 };
 use aitsnap_project_core::{Asset, ExportReceipt, Scene, Workspace};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 use serde::Serialize;
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tauri::{
     AppHandle, Manager, State, WebviewWindow,
     ipc::Response,
@@ -19,9 +23,10 @@ use tauri::{
 
 struct Project {
     workspace: Workspace,
-    layout: Mutex<Vec<Display>>,
+    layout: Mutex<DisplayLayout>,
     capture: Mutex<()>,
-    latest: Mutex<Option<RgbaFrame>>,
+    latest: Mutex<Option<Arc<RgbaFrame>>>,
+    clipboard_copy: Mutex<()>,
     hotkey: Mutex<Option<hotkey::Hotkey>>,
 }
 
@@ -55,16 +60,24 @@ fn front(app: &AppHandle) {
 #[serde(rename_all = "camelCase")]
 struct CaptureOptions {
     displays: Vec<Display>,
+    layout_epoch: u32,
     global_shortcut_active: bool,
     clipboard_capture_ready: bool,
 }
 
 #[tauri::command]
 async fn capture_options(state: State<'_, Project>) -> UiResult<CaptureOptions> {
-    let current = displays().map_err(|e| e.to_string())?;
-    *state.layout.lock().map_err(|_| "显示布局当前不可用。")? = current.clone();
+    let (current, layout_epoch) = {
+        let mut layout = state.layout.lock().map_err(|_| "显示布局当前不可用。")?;
+        let displays = displays().map_err(|error| error.to_string())?;
+        let epoch = layout
+            .update(displays.clone())
+            .map_err(|error| error.to_string())?;
+        (displays, epoch)
+    };
     Ok(CaptureOptions {
         displays: current,
+        layout_epoch,
         global_shortcut_active: state
             .hotkey
             .lock()
@@ -84,6 +97,7 @@ async fn capture_selected(
     window: WebviewWindow,
     rect: Rect,
     context: String,
+    layout_epoch: u32,
 ) -> UiResult<Option<Asset>> {
     if context.chars().count() > 256 {
         return Err("上下文最多为 256 个字符。".into());
@@ -98,9 +112,10 @@ async fn capture_selected(
             .layout
             .lock()
             .map_err(|_| "显示布局当前不可用。")?
-            .clone();
-        if selected_layout.is_empty()
-            || rect.width == 0
+            .for_selection(layout_epoch)
+            .map_err(|_| "显示布局已经刷新。请重新选择截图区域。")?
+            .to_vec();
+        if rect.width == 0
             || rect.height == 0
             || u64::from(rect.width) * u64::from(rect.height) > 16_777_216
         {
@@ -132,7 +147,7 @@ async fn capture_selected(
             .workspace
             .ingest_rgba(rect.width, rect.height, frame.rgba(), &context)
             .map_err(|e| e.to_string())?;
-        *state.latest.lock().map_err(|_| "截图当前不可用。")? = Some(frame);
+        *state.latest.lock().map_err(|_| "截图当前不可用。")? = Some(Arc::new(frame));
         Ok(Some(asset))
     })
     .await
@@ -141,6 +156,18 @@ async fn capture_selected(
 #[tauri::command]
 async fn copy_latest_capture(app: AppHandle, window: WebviewWindow) -> UiResult<()> {
     background(move || {
+        let state = app.state::<Project>();
+        let _operation = state
+            .clipboard_copy
+            .try_lock()
+            .map_err(|_| "已有剪贴板操作正在进行。")?;
+        let image = state
+            .latest
+            .lock()
+            .map_err(|_| "截图当前不可用。")?
+            .as_ref()
+            .cloned()
+            .ok_or("请先截取当前会话中的图像。")?;
         let answer = MessageDialog::new()
             .set_parent(&window)
             .set_title("确认复制截图")
@@ -151,10 +178,7 @@ async fn copy_latest_capture(app: AppHandle, window: WebviewWindow) -> UiResult<
             return Err("已取消复制。".into());
         }
 
-        let state = app.state::<Project>();
-        let image = state.latest.lock().map_err(|_| "截图当前不可用。")?;
-        copy_to_clipboard(image.as_ref().ok_or("请先截取当前会话中的图像。")?)
-            .map_err(|e| e.to_string())
+        copy_to_clipboard(&image).map_err(|error| error.to_string())
     })
     .await
 }
@@ -277,9 +301,10 @@ fn main() {
             let shortcut = hotkey::register(app.handle().clone());
             app.manage(Project {
                 workspace,
-                layout: Mutex::new(Vec::new()),
+                layout: Mutex::new(DisplayLayout::default()),
                 capture: Mutex::new(()),
                 latest: Mutex::new(None),
+                clipboard_copy: Mutex::new(()),
                 hotkey: Mutex::new(shortcut),
             });
             Ok(())

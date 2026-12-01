@@ -173,6 +173,47 @@ impl Directory {
         )?))
     }
 
+    #[cfg(feature = "legacy-import")]
+    pub(crate) fn create_import_stage(
+        self: &Arc<Self>,
+        name: &OsStr,
+    ) -> Result<Arc<Self>, ProjectError> {
+        validate_component(name)?;
+        let relative = units(name)?;
+        let handle = open_native(
+            Some(&self.handle),
+            &relative,
+            DIRECTORY_ACCESS | DELETE,
+            NORMAL_SHARE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )?;
+        Ok(Arc::new(Self::from_handle(
+            handle,
+            self.path.join(name),
+            Some(self.clone()),
+        )?))
+    }
+
+    #[cfg(feature = "legacy-import")]
+    pub(crate) fn publish_import_stage(
+        self: &Arc<Self>,
+        stage: &Arc<Self>,
+        name: &OsStr,
+    ) -> Result<(), ProjectError> {
+        validate_component(name)?;
+        if !stage
+            ._parent
+            .as_ref()
+            .is_some_and(|parent| Arc::ptr_eq(parent, self))
+        {
+            return Err(ProjectError::Invalid(
+                "legacy stage is not bound to the selected parent",
+            ));
+        }
+        rename_new(&stage.handle, &self.handle, &units(name)?)
+    }
+
     pub fn open_file(&self, name: &OsStr) -> Result<File, ProjectError> {
         self.file(
             name,

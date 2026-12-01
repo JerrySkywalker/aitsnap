@@ -140,7 +140,7 @@ impl Canvas {
     }
 }
 
-fn blend(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn blend(dst: &mut [u8], src: &[u8]) {
     let alpha = u32::from(src[3]);
     if alpha == 0 {
         return;

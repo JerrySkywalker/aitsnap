@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Imports explicitly selected public Qt-era formats into a fresh Modern workspace.
+mod contracts;
+mod renderer;
+pub use renderer::{LegacyRenderReceipt, render_legacy_scene};
+
+use crate::{MAX_EDGE, MAX_PNG_BYTES, ProjectError, Workspace, image, new_id, storage, timestamp};
+use contracts::{Artifact, Batch, Scene, Settings};
+use image_codec::{ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const MAX_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_INPUTS: usize = 64;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    Settings,
+    Scene,
+    Batch,
+    Context,
+    ReportHistory,
+}
+
+pub struct Input {
+    pub kind: InputKind,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ImportReceipt {
+    pub schema_version: u32,
+    pub sources: Vec<SourceReceipt>,
+    pub artifacts: Vec<ArtifactReceipt>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SourceReceipt {
+    pub kind: InputKind,
+    pub archive: String,
+    pub sha256: String,
+    pub legacy_schema: u32,
+    pub details: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ArtifactReceipt {
+    pub batch_id: String,
+    pub artifact_id: String,
+    pub region_id: Option<String>,
+    pub kind: String,
+    pub archive: String,
+    pub source_sha256: String,
+    pub source_digest_was_declared: bool,
+    pub modern_asset_id: Option<String>,
+    pub modern_sha256: Option<String>,
+}
+
+struct Staging {
+    workspace: Workspace,
+    archive: Arc<storage::Directory>,
+    receipt: ImportReceipt,
+    bytes: u64,
+    batches: HashSet<String>,
+}
+
+impl Staging {
+    fn add_size(&mut self, bytes: usize) -> Result<(), ProjectError> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes as u64)
+            .filter(|used| *used <= MAX_ARCHIVE_BYTES)
+            .ok_or(ProjectError::Invalid(
+                "legacy import exceeds the archive size limit",
+            ))?;
+        Ok(())
+    }
+
+    fn import_source(&mut self, input: &Input) -> Result<(), ProjectError> {
+        let filename = input
+            .path
+            .file_name()
+            .ok_or(ProjectError::Invalid("choose one explicit legacy file"))?;
+        let directory = storage::Directory::open(
+            input
+                .path
+                .parent()
+                .ok_or(ProjectError::Invalid("choose an absolute legacy path"))?,
+            false,
+        )?;
+        let raw = directory.read_bounded(filename, MAX_DOCUMENT_BYTES)?;
+        self.add_size(raw.len())?;
+        let (version, details) = match input.kind {
+            InputKind::Settings => {
+                let old: Settings = from_json(&raw)?;
+                old.validate()?;
+                let scenes: Vec<_> = old.scenes.iter().map(scene_details).collect();
+                (
+                    old.schema_version,
+                    serde_json::json!({
+                        "old_active_profile": old.profiles[old.active_profile].id,
+                        "profile_count": old.profiles.len(),
+                        "scenes": scenes,
+                        "old_selected_scenes": old.selected_scene_ids,
+                        "preferences_restored_as_data": old.preferences.keys().collect::<Vec<_>>(),
+                        "automatic_actions_enabled": false,
+                    }),
+                )
+            }
+            InputKind::Scene => {
+                let old: Scene = from_json(&raw)?;
+                old.validate()?;
+                (old.schema_version, scene_details(&old))
+            }
+            InputKind::Batch => self.import_batch(&input.path, &directory, &raw)?,
+            InputKind::Context => context_details(&raw)?,
+            InputKind::ReportHistory => report_details(&raw)?,
+        };
+        let name = format!("document-{:04}.json", self.receipt.sources.len() + 1);
+        self.archive.publish(OsStr::new(&name), &raw)?;
+        self.receipt.sources.push(SourceReceipt {
+            kind: input.kind,
+            archive: name,
+            sha256: storage::sha256(&raw),
+            legacy_schema: version,
+            details,
+        });
+        Ok(())
+    }
+
+    fn import_batch(
+        &mut self,
+        manifest: &Path,
+        manifest_root: &Arc<storage::Directory>,
+        raw: &[u8],
+    ) -> Result<(u32, Value), ProjectError> {
+        let batch: Batch = from_json(raw)?;
+        batch.validate()?;
+        if !self.batches.insert(batch.batch_id.clone()) {
+            return Err(ProjectError::Conflict(
+                "legacy capture batch was selected more than once",
+            ));
+        }
+        let image_root = if batch.extensions.storage_layout.as_deref() == Some("flat") {
+            flat_image_root(manifest)?
+        } else {
+            Arc::clone(manifest_root)
+        };
+        let before = self.receipt.artifacts.len();
+        for artifact in &batch.artifacts {
+            if artifact.save_status == "SAVED" {
+                self.import_artifact(&image_root, &batch.batch_id, artifact)?;
+            }
+        }
+        Ok((
+            batch.schema_version,
+            serde_json::json!({
+                "batch_id": batch.batch_id,
+                "old_created_at_utc": batch.created_at_utc,
+                "profile_revision": batch.profile_revision,
+                "layout": batch.extensions.storage_layout.as_deref().unwrap_or("batch"),
+                "saved_artifacts": self.receipt.artifacts.len() - before,
+                "recorded_artifacts": batch.artifacts.len(),
+            }),
+        ))
+    }
+
+    fn import_artifact(
+        &mut self,
+        image_root: &Arc<storage::Directory>,
+        batch_id: &str,
+        artifact: &Artifact,
+    ) -> Result<(), ProjectError> {
+        let path = artifact
+            .relative_path
+            .as_deref()
+            .ok_or(ProjectError::Integrity(
+                "saved artifact has no relative path",
+            ))?;
+        let image_bytes = read_relative(image_root, path)?;
+        self.add_size(image_bytes.len())?;
+        let original_digest = storage::sha256(&image_bytes);
+        if artifact
+            .sha256
+            .as_ref()
+            .is_some_and(|old| !old.eq_ignore_ascii_case(&original_digest))
+        {
+            return Err(ProjectError::Integrity("legacy artifact digest changed"));
+        }
+        let codec = format_of(&image_bytes)?;
+        let original_name = format!(
+            "artifact-{:06}.{}",
+            self.receipt.artifacts.len() + 1,
+            codec.extensions_str()[0]
+        );
+        let modern = if artifact.kind == "ORIGINAL" {
+            let image = decode_legacy(&image_bytes, codec)?;
+            let context = format!(
+                "Legacy batch {} / {}",
+                batch_id,
+                artifact.region_id.as_deref().unwrap_or_default()
+            );
+            Some(self.workspace.ingest_rgba(
+                image.width(),
+                image.height(),
+                image.as_raw(),
+                &context,
+            )?)
+        } else {
+            None
+        };
+        self.archive
+            .publish(OsStr::new(&original_name), &image_bytes)?;
+        self.receipt.artifacts.push(ArtifactReceipt {
+            batch_id: batch_id.to_owned(),
+            artifact_id: artifact.artifact_id.clone(),
+            region_id: artifact.region_id.clone(),
+            kind: artifact.kind.clone(),
+            archive: original_name,
+            source_sha256: original_digest,
+            source_digest_was_declared: artifact.sha256.is_some(),
+            modern_asset_id: modern.as_ref().map(|asset| asset.id.clone()),
+            modern_sha256: modern.map(|asset| asset.sha256),
+        });
+        Ok(())
+    }
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, ProjectError> {
+    serde_json::from_slice(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(raw))
+        .map_err(|_| ProjectError::Integrity("legacy source does not match the selected format"))
+}
+
+fn scene_details(scene: &Scene) -> Value {
+    let mut visible: Vec<_> = scene.layers.iter().filter(|layer| layer.visible).collect();
+    visible.sort_unstable_by(|a, b| a.z_index.cmp(&b.z_index).then(a.layer_id.cmp(&b.layer_id)));
+    serde_json::json!({
+        "scene_id": scene.scene_id,
+        "revision": scene.revision,
+        "width": scene.canvas.width_px,
+        "height": scene.canvas.height_px,
+        "visible_layer_ids": visible.iter().map(|layer| &layer.layer_id).collect::<Vec<_>>(),
+        "visible_aspect_preserved": visible.iter().filter(|layer| layer.preserve_aspect).count(),
+        "authoring": scene.geometry_summary(),
+        "legacy_geometry_preserved_in_archive": true,
+    })
+}
+
+fn context_details(raw: &[u8]) -> Result<(u32, Value), ProjectError> {
+    let old: Value = from_json(raw)?;
+    let version = old["schemaVersion"].as_u64();
+    if version == Some(1)
+        && old["catalogId"].is_string()
+        && old["commands"].is_array()
+        && old["sequences"].is_array()
+    {
+        return Ok((
+            1,
+            serde_json::json!({
+                "record": "catalog",
+                "old_catalog_id": old["catalogId"],
+                "old_revision": old["catalogRevision"],
+                "action_dispatch": false,
+            }),
+        ));
+    }
+    if matches!(version, Some(1 | 2)) && old["eventId"].is_string() && old["runId"].is_string() {
+        return Ok((
+            version.unwrap_or(1) as u32,
+            serde_json::json!({
+                "record": "event",
+                "old_event_id": old["eventId"],
+                "run_id": old["runId"],
+                "action_dispatch": false,
+            }),
+        ));
+    }
+    Err(ProjectError::Integrity("unsupported legacy context record"))
+}
+
+fn report_details(raw: &[u8]) -> Result<(u32, Value), ProjectError> {
+    let old: Value = from_json(raw)?;
+    if old["schemaVersion"].as_u64() != Some(1)
+        || !old["jobId"].is_string()
+        || !old["batchId"].is_string()
+        || !old["state"].is_string()
+        || !old["items"].is_array()
+    {
+        return Err(ProjectError::Integrity("unsupported legacy report history"));
+    }
+    Ok((
+        1,
+        serde_json::json!({
+            "old_job_id": old["jobId"],
+            "old_batch_id": old["batchId"],
+            "old_state": old["state"],
+            "dispatch_enabled": false,
+        }),
+    ))
+}
+
+fn flat_image_root(manifest: &Path) -> Result<Arc<storage::Directory>, ProjectError> {
+    let invalid = || ProjectError::Integrity("flat batch manifest is outside its legacy hierarchy");
+    let batch = manifest
+        .parent()
+        .filter(|dir| dir.file_name().is_some())
+        .ok_or_else(invalid)?;
+    let batches = batch
+        .parent()
+        .filter(|dir| dir.file_name() == Some(OsStr::new("batches")))
+        .ok_or_else(invalid)?;
+    let hidden = batches
+        .parent()
+        .filter(|dir| dir.file_name() == Some(OsStr::new(".aitsnap")))
+        .ok_or_else(invalid)?;
+    if manifest.file_name() != Some(OsStr::new("batch.json")) {
+        return Err(invalid());
+    }
+    storage::Directory::open(hidden.parent().ok_or_else(invalid)?, false)
+}
+
+fn read_relative(root: &Arc<storage::Directory>, relative: &str) -> Result<Vec<u8>, ProjectError> {
+    let mut names = relative.split(['/', '\\']).peekable();
+    let mut current = Arc::clone(root);
+    while let Some(name) = names.next() {
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(ProjectError::Integrity(
+                "legacy artifact escapes its capture root",
+            ));
+        }
+        if names.peek().is_some() {
+            current = current.child(OsStr::new(name), false)?;
+        } else {
+            return current.read_bounded(name, MAX_PNG_BYTES);
+        }
+    }
+    Err(ProjectError::Integrity(
+        "legacy artifact has no relative path",
+    ))
+}
+
+fn format_of(bytes: &[u8]) -> Result<ImageFormat, ProjectError> {
+    let invalid = || ProjectError::Integrity("legacy artifact is not a supported bounded image");
+    match image_codec::guess_format(bytes).map_err(|_| invalid())? {
+        format @ (ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Jpeg) => Ok(format),
+        _ => Err(invalid()),
+    }
+}
+
+fn decode_legacy(bytes: &[u8], codec: ImageFormat) -> Result<image_codec::RgbaImage, ProjectError> {
+    let make_reader = || {
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), codec);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_EDGE);
+        limits.max_image_height = Some(MAX_EDGE);
+        limits.max_alloc = Some(192 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+    };
+    let failure = || ProjectError::Integrity("could not decode retained legacy image");
+    let (width, height) = make_reader().into_dimensions().map_err(|_| failure())?;
+    image::pixel_bytes(width, height)?;
+    let decoded = make_reader().decode().map_err(|_| failure())?.into_rgba8();
+    if decoded.dimensions() != (width, height) {
+        return Err(failure());
+    }
+    Ok(decoded)
+}
+
+/// Build a complete workspace under a staging name and publish it without replacing another directory.
+/// A failed attempt leaves its separate staging workspace for inspection; the requested output remains unchanged.
+#[cfg(windows)]
+pub fn import_new(inputs: &[Input], destination: &Path) -> Result<ImportReceipt, ProjectError> {
+    if !(1..=MAX_INPUTS).contains(&inputs.len()) {
+        return Err(ProjectError::Invalid(
+            "select between 1 and 64 legacy files",
+        ));
+    }
+    let name = destination
+        .file_name()
+        .ok_or(ProjectError::Invalid("choose a new workspace name"))?;
+    let parent = storage::Directory::open(
+        destination
+            .parent()
+            .ok_or(ProjectError::Invalid("choose an existing local parent"))?,
+        false,
+    )?;
+    if parent.exists(name)? {
+        return Err(ProjectError::Conflict("choose a new workspace directory"));
+    }
+    let temporary = OsString::from(format!(
+        ".aitsnap-import-pending-{}",
+        new_id("legacy", timestamp()?)
+    ));
+    let stage = parent.create_import_stage(&temporary)?;
+    let workspace = Workspace {
+        root: Arc::clone(&stage),
+        assets: stage.child(OsStr::new("assets"), true)?,
+    };
+    let archive = stage.child(OsStr::new("legacy"), true)?;
+    let mut transaction = Staging {
+        workspace,
+        archive,
+        receipt: ImportReceipt {
+            schema_version: 1,
+            sources: Vec::new(),
+            artifacts: Vec::new(),
+        },
+        bytes: 0,
+        batches: HashSet::new(),
+    };
+    for input in inputs {
+        transaction.import_source(input)?;
+    }
+    let bytes = serde_json::to_vec(&transaction.receipt)
+        .map_err(|_| ProjectError::Invalid("legacy receipt cannot be encoded"))?;
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(ProjectError::Invalid(
+            "legacy receipt exceeds the supported size",
+        ));
+    }
+    transaction
+        .archive
+        .publish(OsStr::new("receipt.json"), &bytes)?;
+    let Staging {
+        receipt,
+        workspace,
+        archive,
+        ..
+    } = transaction;
+    drop(archive);
+    drop(workspace);
+    parent.publish_import_stage(&stage, name)?;
+    Ok(receipt)
+}
+
+#[cfg(not(windows))]
+pub fn import_new(_inputs: &[Input], _destination: &Path) -> Result<ImportReceipt, ProjectError> {
+    Err(ProjectError::Invalid(
+        "legacy migration requires the Windows handle-relative backend",
+    ))
+}
+
+pub fn inspect(workspace: &Path) -> Result<Vec<u8>, ProjectError> {
+    let root = storage::Directory::open(workspace, false)?;
+    let archive = root.child(OsStr::new("legacy"), false)?;
+    archive.read_bounded("receipt.json", MAX_DOCUMENT_BYTES)
+}

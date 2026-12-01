@@ -6,7 +6,16 @@ rust-version = "1.89"
 license = "Apache-2.0"
 publish = false
 
+[features]
+legacy-import = ["dep:image-codec"]
+
+[[bin]]
+name = "aitsnap-legacy-import"
+path = "src/bin/aitsnap-legacy-import.rs"
+required-features = ["legacy-import"]
+
 [dependencies]
+image-codec = { package = "image", version = "=0.25.8", default-features = false, features = ["bmp", "jpeg", "png"], optional = true }
 png = "=0.18.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"

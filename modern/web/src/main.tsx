@@ -6,7 +6,7 @@ import './modern.css';
 
 type Rect = { x:number; y:number; width:number; height:number };
 type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; primary:boolean };
-type CaptureOptions = { displays:Display[]; globalShortcutActive:boolean; clipboardCaptureReady:boolean };
+type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; clipboardCaptureReady:boolean };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
 type Layer = Rect & { assetId:string };
 type Scene = { width:number; height:number; layers:Layer[] };
@@ -79,7 +79,7 @@ function AssetThumbnail({asset}: {asset:Asset}) {
 }
 
 function App() {
-  const [options,setOptions]=useState<CaptureOptions>({displays:[],globalShortcutActive:false,clipboardCaptureReady:false});
+  const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,clipboardCaptureReady:false});
   const [region,setRegion]=useState<Rect>(initialRect);
   const [context,setContext]=useState('');
   const [assets,setAssets]=useState<Asset[]>([]);
@@ -89,11 +89,13 @@ function App() {
   const [view,setView]=useState<string|null>(null);
   const [status,setStatus]=useState('读取本机显示器和工作区…');
   const [busy,setBusy]=useState(false);
+  const [regionEpoch,setRegionEpoch]=useState(0);
 
   const refresh=useCallback(async (resetRegion:boolean) => {
     const [next, files] = await Promise.all([invoke<CaptureOptions>('capture_options'),invoke<Asset[]>('asset_entries')]);
     setOptions(next);setAssets(files);
     if (resetRegion) {
+      setRegionEpoch(next.layoutEpoch);
       const monitor=next.displays.find(item=>item.primary) ?? next.displays[0];
       if (monitor) setRegion({...monitor.bounds,width:Math.min(1280,monitor.bounds.width),height:Math.min(720,monitor.bounds.height)});
     }
@@ -110,8 +112,9 @@ function App() {
     catch (error) { setStatus(message(error)); }
     finally { setBusy(false); }
   };
+  const chooseRegion = (next:Rect) => { setRegion(next); setRegionEpoch(options.layoutEpoch); };
   const capture = () => void run(async () => {
-    const result=await invoke<Asset|null>('capture_selected',{rect:region,context});
+    const result=await invoke<Asset|null>('capture_selected',{rect:region,context,layoutEpoch:regionEpoch});
     if (!result) {setStatus('已取消截图。');return;}
     setSelected(result.id);
     await refresh(false);
@@ -140,14 +143,14 @@ function App() {
     <main>
       <section className="pane" aria-label="截图区域">
         <h1>截图区域</h1>
-        <Layout items={options.displays} chosen={region} onSelect={setRegion}/>
+        <Layout items={options.displays} chosen={region} onSelect={chooseRegion}/>
         <div className="monitors">{options.displays.map((display,index)=>
-          <button type="button" key={display.id} onClick={()=>setRegion(display.bounds)}>
+          <button type="button" key={display.id} onClick={()=>chooseRegion(display.bounds)}>
             {index+1} · {display.bounds.width} × {display.bounds.height}{display.primary?' · 主屏':''}
           </button>)}</div>
-        <NumericRect value={region} change={setRegion}/>
+        <NumericRect value={region} change={chooseRegion}/>
         <label>上下文（可选）<input maxLength={256} value={context} onChange={event=>setContext(event.target.value)}/></label>
-        <button type="button" className="primary" disabled={busy||!options.displays.length||region.width<1||region.height<1}
+        <button type="button" className="primary" disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch||region.width<1||region.height<1}
           onClick={capture}>截取所选区域</button>
         <button type="button" disabled={busy||!options.clipboardCaptureReady} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture');setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>

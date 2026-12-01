@@ -29,6 +29,56 @@ pub struct Display {
     pub primary: bool,
 }
 
+/// Binds the renderer's physical selection to the exact enumerated topology.
+#[derive(Default)]
+pub struct DisplayLayout {
+    epoch: u32,
+    displays: Vec<Display>,
+}
+
+impl DisplayLayout {
+    pub fn update(&mut self, current: Vec<Display>) -> Result<u32, CaptureError> {
+        if current != self.displays {
+            self.epoch = self.epoch.checked_add(1).ok_or(CaptureError::DisplayLayoutChanged)?;
+            self.displays = current;
+        }
+        Ok(self.epoch)
+    }
+
+    pub fn for_selection(&self, epoch: u32) -> Result<&[Display], CaptureError> {
+        if epoch != self.epoch {
+            return Err(CaptureError::DisplayLayoutChanged);
+        }
+        if self.displays.is_empty() {
+            return Err(CaptureError::NoDisplays);
+        }
+        Ok(&self.displays)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selecting_on_an_old_or_reconnected_display_snapshot_fails_closed() {
+    let mut layout = DisplayLayout::default();
+    assert_eq!(layout.for_selection(0), Err(CaptureError::NoDisplays));
+    let display = Display {
+        id: "synthetic".into(),
+        bounds: Rect { x: -1920, y: 0, width: 1920, height: 1080 },
+        dpi_x: Some(144), dpi_y: Some(144), primary: false,
+    };
+    let first = layout.update(vec![display.clone()]).unwrap();
+    assert_eq!(layout.for_selection(first).unwrap(), &[display.clone()]);
+    assert_eq!(layout.update(vec![display.clone()]).unwrap(), first);
+
+    let empty = layout.update(Vec::new()).unwrap();
+    assert_eq!(layout.for_selection(first), Err(CaptureError::DisplayLayoutChanged));
+    assert_eq!(layout.for_selection(empty), Err(CaptureError::NoDisplays));
+
+    let reopened = layout.update(vec![Display { dpi_x: Some(192), ..display }]).unwrap();
+    assert_eq!(layout.for_selection(first), Err(CaptureError::DisplayLayoutChanged));
+    assert_eq!(layout.for_selection(reopened).unwrap()[0].dpi_x, Some(192));
+}
+
 /// Owned top-down, row-major RGBA8 pixels, with straight alpha.
 #[derive(Clone)]
 pub struct RgbaFrame {
