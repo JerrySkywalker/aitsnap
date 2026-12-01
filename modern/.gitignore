@@ -3,3 +3,4 @@ dist/
 target/
 artifacts/
 *.log
+/src-tauri/gen/schemas/
