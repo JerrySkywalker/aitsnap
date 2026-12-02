@@ -26,25 +26,39 @@ export function resolveProfileLoad(
   };
 }
 
+export type LegacyProfileCue = { id: string; ticket: symbol };
+
 export function createProfileLoadOrder() {
   let latest = Symbol();
 
+  function begin() {
+    latest = Symbol();
+    return latest;
+  }
+
   return {
-    supersede() {
-      latest = Symbol();
+    cue(id: string): LegacyProfileCue {
+      return {id, ticket: begin()};
+    },
+    applyCue(cue: LegacyProfileCue, select: (id: string) => void) {
+      if (cue.ticket === latest) select(cue.id);
+    },
+    select(id: string, apply: (id: string) => void) {
+      begin();
+      apply(id);
     },
     async load<T>(
       prepare: (isCurrent: () => boolean) => Promise<T>,
       commit: (value: T) => void,
+      reportError: (error: unknown) => void,
     ): Promise<void> {
-      const ticket = Symbol();
-      latest = ticket;
+      const ticket = begin();
       const isCurrent = () => latest === ticket;
       try {
         const value = await prepare(isCurrent);
         if (isCurrent()) commit(value);
       } catch (error) {
-        if (isCurrent()) throw error;
+        if (isCurrent()) reportError(error);
       }
     },
   };

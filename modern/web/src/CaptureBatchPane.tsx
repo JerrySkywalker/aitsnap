@@ -3,7 +3,10 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRect } from './LiveCapturePreview';
 import type { CaptureOutput, ControlSelection } from './CaptureControls';
-import { manualProfileLoad, resolveProfileLoad, type ProfileLoadIntent, type ProfileLoadOrder } from './captureProfileLoad';
+import {
+  manualProfileLoad, resolveProfileLoad,
+  type LegacyProfileCue, type ProfileLoadIntent, type ProfileLoadOrder,
+} from './captureProfileLoad';
 
 type Region = { name:string; enabled:boolean; rect:CaptureRect };
 type Revision = { id:string; name:string; savedAtUnixMs:number };
@@ -27,7 +30,7 @@ export function CaptureBatchPane({
   controlSelection:ControlSelection|null;
   onAssetsSaved:()=>Promise<void>;
   importedProfileCount:number;
-  legacyProfileCue:{id:string}|null;
+  legacyProfileCue:LegacyProfileCue|null;
   profileLoadOrder:ProfileLoadOrder;
 }) {
   const [regions,setRegions]=useState<Region[]>([]);
@@ -52,8 +55,8 @@ export function CaptureBatchPane({
   useLayoutEffect(()=>{currentLayoutEpoch.current=layoutEpoch;},[layoutEpoch]);
 
   useLayoutEffect(()=>{
-    if(legacyProfileCue)setProfileId(legacyProfileCue.id);
-  },[legacyProfileCue]);
+    if(legacyProfileCue)profileLoadOrder.applyCue(legacyProfileCue,setProfileId);
+  },[legacyProfileCue,profileLoadOrder]);
 
   useEffect(()=>{
     let live=true;
@@ -121,7 +124,7 @@ export function CaptureBatchPane({
     setCopyIndex(null);
     setResult(null);
     setNotice(next.matchesCurrentLayout?'已载入采集配置。':'显示布局已变化。请核对每个区域的物理坐标，再确认使用当前布局。');
-  }),[layoutEpoch,profileLoadOrder,revisions]);
+  },error=>setNotice(errorText(error))),[layoutEpoch,profileLoadOrder,revisions]);
 
   const open=()=>void run(()=>loadProfile(profileId,manualProfileLoad(profileId,legacyProfileCue?.id)));
 
@@ -195,10 +198,8 @@ export function CaptureBatchPane({
       onChange={event=>setProfileName(event.target.value)}/></label>
     <button type="button" disabled={busy||!calibrated||!regions.length||!profileName.trim()} onClick={save}>保存采集配置</button>
     {revisions.length>0&&<>
-      <label>已保存采集配置<select disabled={busy} value={profileId} onChange={event=>{
-        profileLoadOrder.supersede();
-        setProfileId(event.target.value);
-      }}>
+      <label>已保存采集配置<select disabled={busy} value={profileId}
+        onChange={event=>profileLoadOrder.select(event.target.value,setProfileId)}>
         <option value="">选择配置版本</option>
         {revisions.map(item=><option key={item.id} value={item.id}>{item.name} · {new Date(item.savedAtUnixMs).toLocaleString()}</option>)}
       </select></label>

@@ -152,7 +152,7 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
     const wasActive = profile.index === review.archived.activeProfileIndex;
     onProfileSaved(wasActive ? saved.id : undefined);
     setNotice(wasActive
-      ? '已选中旧版活动配置的新版本「' + saved.name + '」。请在多区域采集中手动载入。'
+      ? '已保存旧版活动配置的新版本「' + saved.name + '」。可在多区域采集中手动选择并载入。'
       : '已保存新配置「' + saved.name + '」。可在多区域采集内选择载入。');
   });
 

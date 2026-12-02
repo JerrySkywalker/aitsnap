@@ -8,7 +8,7 @@ import { WorkbenchTitlebar } from './WorkbenchTitlebar';
 import { settleScenePublication, type SceneOutputEpoch, type ScenePublication } from './sceneOutputPublication';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
-import { createProfileLoadOrder } from './captureProfileLoad';
+import { createProfileLoadOrder, type LegacyProfileCue } from './captureProfileLoad';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
 import { LegacySettingsMigration } from './LegacySettingsMigration';
 import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
@@ -151,7 +151,7 @@ function App() {
   const [regionEpoch,setRegionEpoch]=useState(0);
   const [controlSelection,setControlSelection]=useState<ControlSelection|null>(null);
   const [importedProfileCount,setImportedProfileCount]=useState(0);
-  const [legacyProfileCue,setLegacyProfileCue]=useState<{id:string}|null>(null);
+  const [legacyProfileCue,setLegacyProfileCue]=useState<LegacyProfileCue|null>(null);
   const [profileLoadOrder]=useState(createProfileLoadOrder);
   const [legacyStartup,setLegacyStartup]=useState<{revision:string; value:boolean}|null>(null);
   const [outputSession, setOutputSession] = useState<SceneOutputEpoch | null>(null);
@@ -297,9 +297,8 @@ function App() {
           await refresh(false);
         }} onProfileSaved={cueId=>{
           if (cueId) {
-            // The cue takes precedence before React delivers it to the batch pane.
-            profileLoadOrder.supersede();
-            setLegacyProfileCue({id:cueId});
+            // Allocate the ticket before React delivers the cue to the batch pane.
+            setLegacyProfileCue(profileLoadOrder.cue(cueId));
           }
           setImportedProfileCount(value=>value+1);
         }}/>

@@ -33,14 +33,50 @@ test('a late open cannot replace a later cue or its untouched draft', async () =
   const order = createProfileLoadOrder();
   const pendingA = Promise.withResolvers();
   const draft = { selected:'A', regions:['existing'], route:'save_and_copy' };
-  const old = order.load(() => pendingA.promise, result => Object.assign(draft, result));
+  const old = order.load(
+    () => pendingA.promise, result => Object.assign(draft, result), error => assert.fail(error),
+  );
 
-  order.supersede();
-  draft.selected = 'B';
+  order.applyCue(order.cue('B'), selected => { draft.selected = selected; });
   pendingA.resolve({ selected:'A', regions:['from A'], route:'copy' });
   await old;
 
   assert.deepEqual(draft, { selected:'B', regions:['existing'], route:'save_and_copy' });
+});
+
+test('delayed cue delivery cannot replace a newer manual selection or its loaded draft', async () => {
+  const order = createProfileLoadOrder();
+  const draft = { selected:'A', regions:['original'], route:'save' };
+  const select = selected => { draft.selected = selected; };
+  const queuedB = order.cue('B');
+
+  order.select('C', select);
+  order.applyCue(queuedB, select);
+  assert.deepEqual(draft, { selected:'C', regions:['original'], route:'save' });
+
+  await order.load(async () => ({ selected:'C', regions:['from C'] }),
+    saved => Object.assign(draft, saved), error => assert.fail(error));
+  order.applyCue(queuedB, select);
+  assert.deepEqual(draft, { selected:'C', regions:['from C'], route:'save' });
+});
+
+test('a later load and a later migration cue also supersede previously queued cues', async () => {
+  const order = createProfileLoadOrder();
+  const selections = [];
+  const select = id => selections.push(id);
+  const queuedB = order.cue('B');
+  const loadingC = Promise.withResolvers();
+  const pending = order.load(() => loadingC.promise, select, error => assert.fail(error));
+
+  order.applyCue(queuedB, select);
+  assert.deepEqual(selections, []);
+  loadingC.resolve('C');
+  await pending;
+  const queuedD = order.cue('D');
+  const queuedE = order.cue('E');
+  order.applyCue(queuedE, select);
+  order.applyCue(queuedD, select);
+  assert.deepEqual(selections, ['C', 'E']);
 });
 
 test('an explicitly newer load wins even when the older open finishes last', async () => {
@@ -48,8 +84,9 @@ test('an explicitly newer load wins even when the older open finishes last', asy
   const pendingA = Promise.withResolvers();
   const pendingB = Promise.withResolvers();
   const committed = [];
-  const old = order.load(() => pendingA.promise, value => committed.push(value));
-  const latest = order.load(() => pendingB.promise, value => committed.push(value));
+  const report = error => assert.fail(error);
+  const old = order.load(() => pendingA.promise, value => committed.push(value), report);
+  const latest = order.load(() => pendingB.promise, value => committed.push(value), report);
 
   pendingB.resolve('B');
   await latest;
@@ -59,14 +96,28 @@ test('an explicitly newer load wins even when the older open finishes last', asy
   assert.deepEqual(committed, ['B']);
 });
 
-test('only the current load can report an open failure', async () => {
+test('a load cannot report its rejection after a newer selector action', async () => {
   const order = createProfileLoadOrder();
   const pendingA = Promise.withResolvers();
-  const old = order.load(() => pendingA.promise, () => assert.fail('unexpected old commit'));
-  order.supersede();
+  const messages = [];
+  const report = error => messages.push(error.message);
+  const old = order.load(() => pendingA.promise, () => assert.fail('unexpected commit'), report);
+
+  order.select('B', () => {});
   pendingA.reject(new Error('stale load failed'));
   await old;
+  assert.deepEqual(messages, []);
+});
 
-  await assert.rejects(order.load(async () => { throw new Error('current load failed'); },
-    () => assert.fail('unexpected failed commit')), /current load failed/);
+test('a current failure is presented before yielding to a later selector action', async () => {
+  const order = createProfileLoadOrder();
+  const pendingA = Promise.withResolvers();
+  const events = [];
+  const pending = order.load(() => pendingA.promise, () => assert.fail('unexpected commit'),
+    error => events.push(error.message));
+
+  pendingA.reject(new Error('current load failed'));
+  queueMicrotask(() => order.select('B', id => events.push(id)));
+  await pending;
+  assert.deepEqual(events, ['current load failed', 'B']);
 });
