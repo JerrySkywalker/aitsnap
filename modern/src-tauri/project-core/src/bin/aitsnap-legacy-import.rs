@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use aitsnap_project_core::legacy::{Input, InputKind, import_new, inspect, render_legacy_scene};
+use aitsnap_project_core::legacy::{
+    Input, InputKind, import_new, import_new_with_daily_target_index, inspect, render_legacy_scene,
+};
 use std::{env, ffi::OsStr, path::PathBuf, process::ExitCode};
 
 const USAGE: &str = "\
-aitsnap-legacy-import --workspace-dir <new-path> --batch <batch.json> [--settings <settings-v1.json>] [--scene <template.json>] [--context <source.json>] [--report-history <job.json>]
+aitsnap-legacy-import --workspace-dir <new-path> --batch <batch.json> [--settings <settings-v1.json>] [--scene <template.json>] [--context <source.json>] [--report-history <job.json>] [--daily-target-index <daily-targets-v1.json>]
 aitsnap-legacy-import --inspect <existing-workspace-path>
 aitsnap-legacy-import --render <workspace> <legacy-batch-id> <scene-id> <new-output.png>
 
-Repeat file flags to import multiple explicitly selected records. The source files are read only. Workspaces must use a fixed local Windows drive.";
+Repeat ordinary file flags to import multiple explicitly selected records. Select at most one daily target index alongside ordinary legacy files. The source files are read only. Workspaces must use a fixed local Windows drive.";
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -62,7 +64,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(PathBuf::from)
                 .ok_or("expected a new workspace path")?;
             let mut inputs = Vec::new();
+            let mut index = None;
             while let Some(flag) = args.next() {
+                if flag == OsStr::new("--daily-target-index") {
+                    if index.is_some() {
+                        return Err("select at most one legacy daily target index".into());
+                    }
+                    index = Some(
+                        args.next()
+                            .map(PathBuf::from)
+                            .ok_or("expected one daily target index file")?,
+                    );
+                    continue;
+                }
                 let kind = match flag.to_str() {
                     Some("--settings") => InputKind::Settings,
                     Some("--scene") => InputKind::Scene,
@@ -77,7 +91,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("expected a legacy file path after the input flag")?;
                 inputs.push(Input { kind, path });
             }
-            let receipt = import_new(&inputs, &output)?;
+            let receipt = match index.as_deref() {
+                Some(index) => import_new_with_daily_target_index(&inputs, index, &output)?,
+                None => import_new(&inputs, &output)?,
+            };
             println!("{}", serde_json::to_string_pretty(&receipt)?);
             Ok(())
         }

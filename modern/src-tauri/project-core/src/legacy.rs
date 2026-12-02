@@ -4,10 +4,12 @@
 #[cfg(windows)]
 mod context;
 mod contracts;
+mod daily_target_index;
 mod export_naming;
 mod renderer;
 mod settings;
 pub use crate::capture_profiles::LegacySettingsSource;
+pub use daily_target_index::LegacyDailyTargetIndexReceipt;
 pub use export_naming::{
     LegacyOriginalExportPreview, LegacyOriginalFormat, LegacyOriginalNameIssue,
 };
@@ -52,6 +54,8 @@ pub struct ImportReceipt {
     pub schema_version: u32,
     pub sources: Vec<SourceReceipt>,
     pub artifacts: Vec<ArtifactReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_target_index: Option<LegacyDailyTargetIndexReceipt>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -145,17 +149,7 @@ impl Staging<'_> {
     }
 
     fn import_source(&mut self, input: &Input) -> Result<(), ProjectError> {
-        let filename = input
-            .path
-            .file_name()
-            .ok_or(ProjectError::Invalid("choose one explicit legacy file"))?;
-        let directory = storage::Directory::open(
-            input
-                .path
-                .parent()
-                .ok_or(ProjectError::Invalid("choose an absolute legacy path"))?,
-            false,
-        )?;
+        let (directory, filename) = selected_legacy_document(&input.path)?;
         let limit = if matches!(input.kind, InputKind::Context) {
             MAX_CONTEXT_DOCUMENT_BYTES
         } else {
@@ -198,6 +192,17 @@ impl Staging<'_> {
             legacy_schema: version,
             details,
         });
+        Ok(())
+    }
+
+    fn import_daily_target_index(&mut self, index: &Path) -> Result<(), ProjectError> {
+        let (directory, filename) = selected_legacy_document(index)?;
+        let raw = directory.read_bounded(filename, daily_target_index::MAX_BYTES)?;
+        let details = daily_target_index::describe(&raw)?;
+        self.add_size(raw.len())?;
+        self.staging
+            .publish(&self.archive, daily_target_index::ARCHIVE_NAME, &raw)?;
+        self.receipt.daily_target_index = Some(details);
         Ok(())
     }
 
@@ -433,10 +438,47 @@ fn decode_legacy(bytes: &[u8], codec: ImageFormat) -> Result<image_codec::RgbaIm
 /// Build a complete workspace under a staging name and publish it without replacing another directory.
 /// Input failure rolls back the importer-owned handles. A publication collision preserves the completed stage.
 #[cfg(windows)]
+fn selected_legacy_document(
+    path: &Path,
+) -> Result<(Arc<storage::Directory>, &OsStr), ProjectError> {
+    let filename = path
+        .file_name()
+        .ok_or(ProjectError::Invalid("choose one explicit legacy file"))?;
+    let directory = storage::Directory::open(
+        path.parent()
+            .ok_or(ProjectError::Invalid("choose an absolute legacy path"))?,
+        false,
+    )?;
+    Ok((directory, filename))
+}
+
 pub fn import_new(inputs: &[Input], destination: &Path) -> Result<ImportReceipt, ProjectError> {
+    import_new_transaction(inputs, None, destination)
+}
+
+/// Archive one explicitly selected Qt index alongside an ordinary legacy import.
+pub fn import_new_with_daily_target_index(
+    inputs: &[Input],
+    index: &Path,
+    destination: &Path,
+) -> Result<ImportReceipt, ProjectError> {
+    import_new_transaction(inputs, Some(index), destination)
+}
+
+#[cfg(windows)]
+fn import_new_transaction(
+    inputs: &[Input],
+    index: Option<&Path>,
+    destination: &Path,
+) -> Result<ImportReceipt, ProjectError> {
     if !(1..=MAX_INPUTS).contains(&inputs.len()) {
         return Err(ProjectError::Invalid(
             "select between 1 and 64 legacy files",
+        ));
+    }
+    if index.is_some() && inputs.len() == MAX_INPUTS {
+        return Err(ProjectError::Invalid(
+            "legacy input limit includes the daily target index",
         ));
     }
     let name = destination
@@ -474,12 +516,16 @@ pub fn import_new(inputs: &[Input], destination: &Path) -> Result<ImportReceipt,
                 schema_version: 1,
                 sources: Vec::new(),
                 artifacts: Vec::new(),
+                daily_target_index: None,
             },
             bytes: 0,
             batches: HashSet::new(),
         };
         for input in inputs {
             transaction.import_source(input)?;
+        }
+        if let Some(index) = index {
+            transaction.import_daily_target_index(index)?;
         }
         let bytes = serde_json::to_vec(&transaction.receipt)
             .map_err(|_| ProjectError::Invalid("legacy receipt cannot be encoded"))?;
@@ -518,7 +564,11 @@ pub fn import_new(inputs: &[Input], destination: &Path) -> Result<ImportReceipt,
 }
 
 #[cfg(not(windows))]
-pub fn import_new(_inputs: &[Input], _destination: &Path) -> Result<ImportReceipt, ProjectError> {
+fn import_new_transaction(
+    _inputs: &[Input],
+    _index: Option<&Path>,
+    _destination: &Path,
+) -> Result<ImportReceipt, ProjectError> {
     Err(ProjectError::Invalid(
         "legacy migration requires the Windows handle-relative backend",
     ))
@@ -748,6 +798,23 @@ pub fn inspect(workspace: &Path) -> Result<Vec<u8>, ProjectError> {
                 "legacy archive digest or size is invalid",
             ));
         }
+    }
+    if let Some(expected) = receipt.daily_target_index.as_ref() {
+        let raw = archive.read_bounded(
+            daily_target_index::ARCHIVE_NAME,
+            daily_target_index::MAX_BYTES,
+        )?;
+        if total + raw.len() as u64 > MAX_ARCHIVE_BYTES
+            || daily_target_index::describe(&raw)? != *expected
+        {
+            return Err(ProjectError::Integrity(
+                "legacy daily target index provenance changed",
+            ));
+        }
+    } else if archive.exists(OsStr::new(daily_target_index::ARCHIVE_NAME))? {
+        return Err(ProjectError::Integrity(
+            "legacy daily target index receipt is missing",
+        ));
     }
     let assets = root.child(OsStr::new("assets"), false)?;
     let migrated = Workspace { root, assets };

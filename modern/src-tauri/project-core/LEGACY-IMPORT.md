@@ -16,6 +16,8 @@ aitsnap-modern --workspace-dir 'C:\AITSnap\Migrated'
 
 The importer reads settings schemas 1–6, scene templates and batch manifests at schema 1, legacy sequence catalogs, execution events v1/v2, saved context receipts and context exports, and individual Word job records at schema 1. It resolves both batch-relative and fixed-hierarchy flat paths. Original retained captures become loadable Modern assets. Exact JSON and original, composite, and Word display copy bytes are retained under `legacy/`. The receipt identifies the old and new digests separately. Inspection reads every archived record and imported original, checks the recorded digests and reports a failure if any asset has changed.
 
+To archive one Qt `daily-targets-v1.json`, add `--daily-target-index 'C:\AITSnap\Old\daily-targets-v1.json'` alongside at least one ordinary legacy source. This accepts a UTF-8 version 1 index of up to 1 MiB and 4,096 routes. The original bytes are stored as `legacy/daily-target-index.json`. Its optional receipt entry records SHA-256, target counts and disabled dispatch. The inspector checks this entry and the archived bytes together. ASCII root keys are recomputed by the legacy rule. Unicode root keys are counted as unverified while their records remain inert. Embedded roots and document paths are stored as text. Continue choosing Modern report targets manually. Use the new inspector for index verification. Older inspectors cover the ordinary archive records.
+
 Legacy paths, report jobs and hotkeys are retained as data. The importer grants them no runtime permission. Modern previews and selectively applies supported preferences from the verified settings archive. Scene templates can be rendered from their imported batch with `--render <workspace> <batch-id> <scene-id> <new-output.png>`. The renderer uses the selected template revision and retained original image digests. It applies crop, aspect fit, rotation, visibility and stacking. Skips and placeholders remain explicit in the result.
 
 Open the new workspace with aitsnap-modern --workspace-dir. In the capture pane open **迁移已归档的旧设置** and select an archived settings file. Preview the source SHA-256 and each proposed change before selecting and confirming the values to apply. Modern rechecks the archive digest and the saved preferences revision after confirmation.
@@ -49,6 +51,8 @@ The importer stages a new workspace on the selected local volume. Existing desti
 ## 迁移说明
 
 从候选安装目录或便携包解压目录运行 aitsnap-legacy-import.exe。参数只接受显式选定的旧文件。新工作区应放在已存在的本机目录下，并使用新的名称。迁移后先检查旧文件与导入文件的摘要，再用 aitsnap-modern --workspace-dir 打开新工作区。原始文件会保留，历史路径和 Word 作业需要在新版界面重新确认才能使用。导入校验失败会回滚本次写入。若最终发布受阻，可在父目录检查保留的 .aitsnap-import-pending-…。
+
+归档旧版 `daily-targets-v1.json` 时，在至少一份普通旧记录的导入命令中加 `--daily-target-index 'C:\AITSnap\Old\daily-targets-v1.json'`。只接受单份 UTF-8 v1 索引，最多 1 MiB 和 4,096 条路由。归档保留原始字节，回执记录哈希、条目数和禁用派发状态。新版 `--inspect` 复核该索引。ASCII 根目录按旧版键规则校验，Unicode 根目录的键标记为未验证。索引中的路径作为文本保留，Modern 报告目标仍由用户手动选择。旧版检查器只覆盖普通归档记录。
 
 ### 应用已归档的旧设置
 

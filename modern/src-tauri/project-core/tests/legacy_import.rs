@@ -4,7 +4,10 @@
 
 use aitsnap_project_core::{
     Workspace,
-    legacy::{Input, InputKind, import_new, inspect, render_legacy_scene},
+    legacy::{
+        Input, InputKind, import_new, import_new_with_daily_target_index, inspect,
+        render_legacy_scene,
+    },
 };
 use image_codec::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::{Value, json};
@@ -81,6 +84,130 @@ fn batch(id: &str, layout: &str, name: &str, sha: &str) -> Value {
         }],
         "extensions":{"storageLayout": layout}
     })
+}
+
+#[test]
+fn imports_daily_target_index_as_inert_pinned_sidecar_and_reopens_legacy_v1() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let report = root.join("history.json");
+    let report_bytes = include_bytes!("../../../../tests/fixtures/synthetic-ait/report-job.json");
+    fs::write(&report, report_bytes).unwrap();
+    let index = root.join("daily-targets-v1.json");
+    let old_root = "Q:/Archive Only";
+    let key = digest(b"q:/archive only\n2024-02-29");
+    let index_bytes = put(
+        &index,
+        json!({
+            "schemaVersion":1,
+            "targets":{(key):{
+                "root":old_root,
+                "date":"2024-02-29",
+                "documentPath":"Q:/Archive Only/AITSnap-20240229-070304005-2.docx",
+                "firstBatchTimeUtc":"2024-02-28T23:03:04.005Z"
+            }}
+        }),
+    );
+    let input = [Input {
+        kind: InputKind::ReportHistory,
+        path: report.clone(),
+    }];
+    let destination = root.join("Modern");
+    let receipt = import_new_with_daily_target_index(&input, &index, &destination).unwrap();
+    assert_eq!(receipt.schema_version, 1);
+    assert_eq!(receipt.sources.len(), 1);
+    assert_eq!(receipt.sources[0].details["dispatch_enabled"], false);
+    let sidecar = receipt.daily_target_index.as_ref().unwrap();
+    assert_eq!(sidecar.archive, "daily-target-index.json");
+    assert_eq!(sidecar.sha256, digest(&index_bytes));
+    assert_eq!(sidecar.target_count, 1);
+    assert_eq!(sidecar.ascii_keys_verified, 1);
+    assert_eq!(sidecar.unicode_keys_unverified, 0);
+    assert!(!sidecar.dispatch_enabled);
+
+    let archive = destination.join("legacy");
+    let path = archive.join(&sidecar.archive);
+    assert_eq!(fs::read(&path).unwrap(), index_bytes);
+    assert!(!destination.join("report-queue").exists());
+    assert_eq!(fs::read(&report).unwrap(), report_bytes);
+    assert_eq!(fs::read(&index).unwrap(), index_bytes);
+    let manifest = archive.join("receipt.json");
+    let verified_bytes = inspect(&destination).unwrap();
+    let mut tampered: Value = serde_json::from_slice(&verified_bytes).unwrap();
+    assert_eq!(tampered["daily_target_index"]["sha256"], sidecar.sha256);
+    tampered["daily_target_index"]["dispatch_enabled"] = json!(true);
+    put(&manifest, tampered.clone());
+    assert!(inspect(&destination).is_err());
+
+    tampered
+        .as_object_mut()
+        .unwrap()
+        .remove("daily_target_index");
+    put(&manifest, tampered.clone());
+    assert!(inspect(&destination).is_err());
+    fs::write(&manifest, &verified_bytes).unwrap();
+    fs::write(&path, [&index_bytes[..], b"\n"].concat()).unwrap();
+    assert!(inspect(&destination).is_err());
+    fs::write(&path, &index_bytes).unwrap();
+    assert_eq!(inspect(&destination).unwrap(), verified_bytes);
+
+    let legacy = root.join("LegacyOnly");
+    import_new(&input, &legacy).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&inspect(&legacy).unwrap()).unwrap(),
+        tampered
+    );
+}
+
+#[test]
+fn invalid_daily_index_rolls_back_without_relaxing_legacy_job_validation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let report = root.join("history.json");
+    let history = include_bytes!("../../../../tests/fixtures/synthetic-ait/report-job.json");
+    fs::write(&report, history).unwrap();
+    let index = root.join("daily-targets-v1.json");
+    let original = put(&index, json!({"schemaVersion":1,"targets":{}}));
+    let standalone = root.join("StandaloneIndex");
+    assert!(import_new_with_daily_target_index(&[], &index, &standalone).is_err());
+    assert!(!standalone.exists());
+    let legacy_only = root.join("WrongKind");
+    assert!(
+        import_new(
+            &[Input {
+                kind: InputKind::ReportHistory,
+                path: index.clone()
+            }],
+            &legacy_only,
+        )
+        .is_err()
+    );
+    assert!(!legacy_only.exists());
+    assert_eq!(fs::read(&index).unwrap(), original);
+
+    let invalid = put(&index, json!({"schemaVersion":2,"targets":{}}));
+    let dest = root.join("InvalidIndex");
+    assert!(
+        import_new_with_daily_target_index(
+            &[Input {
+                kind: InputKind::ReportHistory,
+                path: report.clone()
+            }],
+            &index,
+            &dest,
+        )
+        .is_err()
+    );
+    assert!(!dest.exists());
+    assert_eq!(fs::read(&report).unwrap(), history);
+    assert_eq!(fs::read(&index).unwrap(), invalid);
+    assert!(fs::read_dir(root).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".aitsnap-import-pending-")
+    }));
 }
 
 #[test]
