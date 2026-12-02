@@ -7,10 +7,13 @@ export type CaptureOutput = 'save' | 'copy' | 'save_and_copy';
 export type ControlSelection = {profileId:string|null; route:CaptureOutput|null};
 type Action = {kind:'workbench'} | {kind:'profile'; profileId:string; route:CaptureOutput};
 type Binding = {shortcut:string; action:Action};
+type ProfileShortcutGroup = {enabled:boolean; profileId:string; primary:string; alternate:string};
+type ProfileShortcutKey = 'save'|'copy'|'saveAndCopy';
 type Preferences = {
   schemaVersion:number;
   primary:Binding|null;
   alternate:Binding|null;
+  profileShortcuts?:Partial<Record<ProfileShortcutKey, ProfileShortcutGroup>>;
   startInTray:boolean;
   minimizeToTray:boolean;
 };
@@ -22,8 +25,8 @@ type Controls = {
   preferences:Preferences;
   revision:string;
   paused:boolean;
-  registrations:[Registration, Registration];
-  missingProfiles:[boolean, boolean];
+  registrations:Registration[];
+  missingProfiles:boolean[];
   trayAvailable:boolean;
   loadError:string|null;
   notice:string|null;
@@ -31,9 +34,16 @@ type Controls = {
 type Profile = {id:string; name:string; savedAtUnixMs:number};
 const CHANGE_EVENT = 'aitsnap-capture-controls-changed';
 const SLOTS = ['primary', 'alternate'] as const;
+const GROUPS = [
+  {key:'save', label:'保存原图', firstSlot:2},
+  {key:'copy', label:'复制一张', firstSlot:4},
+  {key:'saveAndCopy', label:'保存原图并复制一张', firstSlot:6},
+] as const;
+const EMPTY_GROUP:ProfileShortcutGroup = {enabled:false, profileId:'', primary:'', alternate:''};
 
-function registrationText(registration:Registration, missingProfile:boolean) {
+function registrationText(registration:Registration|undefined, missingProfile:boolean) {
   if (missingProfile) return '采集配置不可用';
+  if (!registration) return '未启用';
   switch (registration.state) {
     case 'active': return '已注册';
     case 'paused': return '已暂停';
@@ -43,6 +53,17 @@ function registrationText(registration:Registration, missingProfile:boolean) {
       ? '热键服务不可用'
       : '注册失败（Win32 '+registration.code+'）';
   }
+}
+
+function ProfileOptions({selected, profiles}: {selected:string; profiles:Profile[]}) {
+  return <>
+    <option value="">选择已保存的采集配置</option>
+    {selected && !profiles.some(item => item.id === selected) &&
+      <option value={selected}>当前配置版本</option>}
+    {profiles.map(item => <option key={item.id} value={item.id}>
+      {item.name} · {new Date(item.savedAtUnixMs).toLocaleString()}
+    </option>)}
+  </>;
 }
 
 const message = (error:unknown) => typeof error === 'string' ? error : '无法完成热键和托盘操作。';
@@ -87,17 +108,26 @@ export function CaptureControls({disabled, onSelection, legacyStartup}: {
         }
       });
     };
-    const listener = getCurrentWebviewWindow().listen(CHANGE_EVENT, refresh);
-    // Subscribe first and then consume requests queued while the webview was starting.
+    const window = getCurrentWebviewWindow();
+    const listener = window.listen(CHANGE_EVENT, refresh);
+    const focused = window.onFocusChanged(({payload}) => {
+      if (payload) refresh();
+    });
+    // Consume requests queued during webview startup or while it was hidden.
     void listener.then(refresh).catch(error => {
       if (alive) {
         setNotice(message(error));
         refresh();
       }
     });
+    void focused.catch(error => {
+      if (alive) setNotice(message(error));
+    });
     return () => {
       alive = false;
-      void listener.then(unlisten => unlisten()).catch(() => {});
+      for (const subscription of [listener, focused]) {
+        void subscription.then(unlisten => unlisten()).catch(() => {});
+      }
     };
   }, [onSelection]);
 
@@ -121,6 +151,16 @@ export function CaptureControls({disabled, onSelection, legacyStartup}: {
 
   const changeBinding = (slot:typeof SLOTS[number], binding:Binding|null) => {
     setDraft(current => current && {...current, [slot]:binding});
+  };
+
+  const changeGroup = (key:ProfileShortcutKey, change:Partial<ProfileShortcutGroup>) => {
+    setDraft(current => current && {
+      ...current,
+      profileShortcuts: {
+        ...current.profileShortcuts,
+        [key]: {...(current.profileShortcuts?.[key] ?? EMPTY_GROUP), ...change},
+      },
+    });
   };
 
   return <details className="capture-controls" onToggle={event => {
@@ -155,12 +195,7 @@ export function CaptureControls({disabled, onSelection, legacyStartup}: {
             {profile && <>
               <label>采集配置版本<select value={profile.profileId}
                 onChange={event => changeBinding(slot,{...binding,action:{...profile,profileId:event.target.value}})}>
-                <option value="">选择已保存的采集配置</option>
-                {profile.profileId && !profiles.some(item => item.id === profile.profileId) &&
-                  <option value={profile.profileId}>当前配置版本</option>}
-                {profiles.map(item => <option key={item.id} value={item.id}>
-                  {item.name} · {new Date(item.savedAtUnixMs).toLocaleString()}
-                </option>)}
+                <ProfileOptions selected={profile.profileId} profiles={profiles}/>
               </select></label>
               <label>输出选择<select value={profile.route}
                 onChange={event => changeBinding(slot,{...binding,action:{...profile,route:event.target.value as CaptureOutput}})}>
@@ -172,7 +207,30 @@ export function CaptureControls({disabled, onSelection, legacyStartup}: {
           </>}
         </fieldset>;
       })}
-      <p className="hint">热键只打开工作台或载入选区。采集和复制仍需要原生确认。</p>
+      {GROUPS.map(({key, label, firstSlot}) => {
+        const group = draft.profileShortcuts?.[key] ?? EMPTY_GROUP;
+        return <fieldset key={key} disabled={busy||!!controls.loadError}>
+          <legend>{label}热键组</legend>
+          <label className="check"><input type="checkbox" checked={group.enabled}
+            onChange={event => changeGroup(key,{enabled:event.target.checked})}/>启用{label}热键组</label>
+          <label>{label}采集配置版本<select value={group.profileId}
+            onChange={event => changeGroup(key,{profileId:event.target.value})}>
+            <ProfileOptions selected={group.profileId} profiles={profiles}/>
+          </select></label>
+          {SLOTS.map((slot,index) => {
+            const title = index === 0 ? '主热键' : '备用热键';
+            const status = registrationText(
+              controls.registrations[firstSlot+index], controls.missingProfiles[firstSlot+index],
+            );
+            return <label key={slot}>
+              {label}{title}<input value={group[slot]} maxLength={40} spellCheck={false}
+                onChange={event => changeGroup(key,{[slot]:event.target.value})}/>
+              <span>{status}</span>
+            </label>;
+          })}
+        </fieldset>;
+      })}
+      <p className="hint">三组输出热键只准备已保存的选区和输出方式，并保留当前前台窗口。切回工作台核对选区，再确认采集和复制。</p>
       <label className="check"><input type="checkbox" checked={draft.startInTray} disabled={busy||!!controls.loadError}
         onChange={event => setDraft({...draft,startInTray:event.target.checked})}/>启动时进入通知区域</label>
       <label className="check"><input type="checkbox" checked={draft.minimizeToTray} disabled={busy||!!controls.loadError}

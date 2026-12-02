@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) const SLOT_COUNT: usize = 8;
+pub(crate) type Slots<T> = [T; SLOT_COUNT];
+
+#[cfg(test)]
+fn fixture_slots<T: Copy>(pair: [T; 2], remaining: T) -> Slots<T> {
+    std::array::from_fn(|slot| pair.get(slot).copied().unwrap_or(remaining))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
     modifiers: u32,
@@ -97,13 +105,13 @@ pub enum Finish {
 }
 
 pub struct Registration {
-    statuses: [Status; 2],
+    statuses: Slots<Status>,
     #[cfg(windows)]
     worker: Option<native::Worker>,
 }
 
 impl Registration {
-    pub fn idle(chords: [Option<Chord>; 2], paused: bool) -> Self {
+    pub fn idle(chords: Slots<Option<Chord>>, paused: bool) -> Self {
         Self {
             statuses: idle_statuses(chords, paused),
             #[cfg(windows)]
@@ -112,7 +120,7 @@ impl Registration {
     }
 
     pub fn start(
-        chords: [Option<Chord>; 2],
+        chords: Slots<Option<Chord>>,
         revision: u64,
         dispatch: impl Fn(Trigger) + Send + 'static,
     ) -> Self {
@@ -136,7 +144,7 @@ impl Registration {
         false
     }
 
-    pub fn statuses(&self) -> [Status; 2] {
+    pub fn statuses(&self) -> Slots<Status> {
         #[cfg(windows)]
         if let Some(worker) = &self.worker {
             let current = worker.statuses();
@@ -149,7 +157,7 @@ impl Registration {
         self.statuses.map(inactive)
     }
 
-    pub fn prepare(&mut self, chords: [Option<Chord>; 2]) -> Result<Prepared<'_>, Finish> {
+    pub fn prepare(&mut self, chords: Slots<Option<Chord>>) -> Result<Prepared<'_>, Finish> {
         let statuses = idle_statuses(chords, false);
         #[cfg(windows)]
         let statuses = match &self.worker {
@@ -184,7 +192,7 @@ impl Registration {
 
 pub struct Prepared<'a> {
     registration: &'a mut Registration,
-    pub statuses: [Status; 2],
+    pub statuses: Slots<Status>,
     completed: bool,
 }
 
@@ -212,7 +220,7 @@ impl Drop for Prepared<'_> {
     }
 }
 
-fn idle_statuses(chords: [Option<Chord>; 2], paused: bool) -> [Status; 2] {
+fn idle_statuses(chords: Slots<Option<Chord>>, paused: bool) -> Slots<Status> {
     chords.map(|chord| match chord {
         None => Status::Disabled,
         Some(_) if paused => Status::Paused,
@@ -229,7 +237,7 @@ fn inactive(status: Status) -> Status {
 
 #[cfg(windows)]
 mod native {
-    use super::{Chord, Finish, Status, Trigger, idle_statuses};
+    use super::{Chord, Finish, SLOT_COUNT, Slots, Status, Trigger, idle_statuses};
     use std::{
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         ptr::{null, null_mut},
@@ -263,13 +271,13 @@ mod native {
     const SETTLE_POLL_MS: u32 = 50;
 
     pub(super) enum Command {
-        Prepare([Option<Chord>; 2]),
+        Prepare(Slots<Option<Chord>>),
         Commit(u64),
         Abort,
     }
 
     pub(super) enum Reply {
-        Prepared([Status; 2]),
+        Prepared(Slots<Status>),
         Finished(bool),
         Unconfirmed,
     }
@@ -285,16 +293,16 @@ mod native {
         thread: Option<JoinHandle<()>>,
         thread_id: u32,
         commands: mpsc::SyncSender<Request>,
-        committed: Arc<Mutex<[Status; 2]>>,
+        committed: Arc<Mutex<Slots<Status>>>,
         fallback: Arc<AtomicBool>,
     }
 
     impl Worker {
         pub(super) fn start(
-            chords: [Option<Chord>; 2],
+            chords: Slots<Option<Chord>>,
             revision: u64,
             dispatch: impl Fn(Trigger) + Send + 'static,
-        ) -> Option<(Self, [Status; 2])> {
+        ) -> Option<(Self, Slots<Status>)> {
             // The unnamed stop event stays open until the registration owner has joined.
             let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
             if raw.is_null() {
@@ -414,7 +422,7 @@ mod native {
             self.thread.as_ref().is_some_and(JoinHandle::is_finished)
         }
 
-        pub(super) fn statuses(&self) -> [Status; 2] {
+        pub(super) fn statuses(&self) -> Slots<Status> {
             *self
                 .committed
                 .lock()
@@ -471,8 +479,8 @@ mod native {
     fn service_request(
         request: Request,
         bindings: &mut Bindings,
-        prepared: &mut Option<[Status; 2]>,
-        committed: &Mutex<[Status; 2]>,
+        prepared: &mut Option<Slots<Status>>,
+        committed: &Mutex<Slots<Status>>,
         mut register: impl FnMut(usize, Chord) -> Status,
         mut unregister: impl FnMut(usize) -> bool,
     ) {
@@ -528,7 +536,7 @@ mod native {
     struct NativeBindings(Bindings);
 
     impl NativeBindings {
-        fn prepare(&mut self, chords: [Option<Chord>; 2]) -> [Status; 2] {
+        fn prepare(&mut self, chords: Slots<Option<Chord>>) -> Slots<Status> {
             self.0.prepare(chords, register)
         }
 
@@ -571,21 +579,21 @@ mod native {
         }
     }
 
-    // Four IDs allow two old chords and two distinct provisional chords to coexist.
+    // Allow every committed chord and a disjoint full provisional set on the same owner.
     #[derive(Default)]
     struct Bindings {
-        held: [Option<Chord>; 4],
-        active: [Option<usize>; 2],
-        prepared: [Option<usize>; 2],
+        held: [Option<Chord>; SLOT_COUNT * 2],
+        active: Slots<Option<usize>>,
+        prepared: Slots<Option<usize>>,
         revision: u64,
     }
 
     impl Bindings {
         fn prepare(
             &mut self,
-            chords: [Option<Chord>; 2],
+            chords: Slots<Option<Chord>>,
             mut register: impl FnMut(usize, Chord) -> Status,
-        ) -> [Status; 2] {
+        ) -> Slots<Status> {
             std::array::from_fn(|slot| {
                 self.prepared[slot] = None;
                 let Some(chord) = chords[slot] else {
@@ -618,7 +626,7 @@ mod native {
         }
 
         fn abort(&mut self, mut unregister: impl FnMut(usize) -> bool) -> bool {
-            self.prepared = [None; 2];
+            self.prepared = [None; SLOT_COUNT];
             let mut clean = true;
             for (index, held) in self.held.iter_mut().enumerate() {
                 if held.is_some() && !self.active.contains(&Some(index)) {
@@ -662,6 +670,77 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::hotkey::fixture_slots;
+
+        #[test]
+        fn all_eight_replacements_fit_without_releasing_committed_routes() {
+            let mut bindings = Bindings::default();
+            let first: Slots<_> = std::array::from_fn(|slot| {
+                Some(Chord::parse(&format!("Ctrl+Alt+F{}", 13 + slot)).unwrap().0)
+            });
+            let next: Slots<_> = std::array::from_fn(|slot| {
+                Some(
+                    Chord::parse(&format!("Ctrl+Shift+F{}", 13 + slot))
+                        .unwrap()
+                        .0,
+                )
+            });
+            assert_eq!(
+                bindings.prepare(first, |_, _| Status::Active),
+                [Status::Active; SLOT_COUNT]
+            );
+            assert!(bindings.commit(11, |_| panic!("initial slots should remain registered")));
+            let mut assigned = Vec::new();
+            let staged = bindings.prepare(next, |id, _| {
+                assigned.push(id);
+                if id == FIRST_ID + SLOT_COUNT * 2 - 1 {
+                    Status::Conflict { code: 1409 }
+                } else {
+                    Status::Active
+                }
+            });
+            assert_eq!(
+                assigned,
+                (FIRST_ID + SLOT_COUNT..FIRST_ID + SLOT_COUNT * 2).collect::<Vec<_>>()
+            );
+            assert_eq!(staged[SLOT_COUNT - 1], Status::Conflict { code: 1409 });
+            assert_eq!(
+                bindings.message(
+                    FIRST_ID + SLOT_COUNT - 1,
+                    chord_data(first[SLOT_COUNT - 1].unwrap())
+                ),
+                Some(Trigger {
+                    slot: SLOT_COUNT - 1,
+                    revision: 11
+                })
+            );
+            let mut removed = Vec::new();
+            assert!(bindings.abort(|id| {
+                removed.push(id);
+                true
+            }));
+            assert_eq!(removed, assigned[..SLOT_COUNT - 1]);
+            assert_eq!(
+                bindings.prepare(next, |_, _| Status::Active),
+                [Status::Active; SLOT_COUNT]
+            );
+            assert!(bindings.commit(12, |_| true));
+            assert_eq!(
+                bindings.message(
+                    FIRST_ID + SLOT_COUNT * 2 - 1,
+                    chord_data(next[SLOT_COUNT - 1].unwrap())
+                ),
+                Some(Trigger {
+                    slot: SLOT_COUNT - 1,
+                    revision: 12
+                })
+            );
+            assert!(
+                bindings
+                    .message(FIRST_ID, chord_data(first[0].unwrap()))
+                    .is_none()
+            );
+        }
 
         #[test]
         fn dispatch_checks_registered_id_and_exact_chord() {
@@ -669,8 +748,11 @@ mod native {
             let alternate = chord("Ctrl+Alt+F9");
             let mut bindings = Bindings::default();
             assert_eq!(
-                bindings.prepare([Some(primary), Some(alternate)], |_, _| Status::Active),
-                [Status::Active; 2]
+                bindings.prepare(
+                    fixture_slots([Some(primary), Some(alternate)], None),
+                    |_, _| Status::Active
+                ),
+                fixture_slots([Status::Active, Status::Active], Status::Disabled)
             );
             assert!(bindings.commit(4, |_| true));
             assert_eq!(
@@ -711,20 +793,28 @@ mod native {
             let added = chord("Ctrl+Shift+F10");
             let conflict = chord("Ctrl+Shift+F11");
             let mut bindings = Bindings::default();
-            bindings.prepare([Some(first), Some(second)], |_, _| Status::Active);
+            bindings.prepare(fixture_slots([Some(first), Some(second)], None), |_, _| {
+                Status::Active
+            });
             assert!(bindings.commit(7, |_| unreachable!()));
 
             let denied = Status::Conflict {
                 code: ERROR_HOTKEY_ALREADY_REGISTERED,
             };
-            let simulated = bindings.prepare([Some(added), Some(conflict)], |_, chord| {
-                if chord == conflict {
-                    denied
-                } else {
-                    Status::Active
-                }
-            });
-            assert_eq!(simulated, [Status::Active, denied]);
+            let simulated = bindings.prepare(
+                fixture_slots([Some(added), Some(conflict)], None),
+                |_, chord| {
+                    if chord == conflict {
+                        denied
+                    } else {
+                        Status::Active
+                    }
+                },
+            );
+            assert_eq!(
+                simulated,
+                fixture_slots([Status::Active, denied], Status::Disabled)
+            );
             assert!(bindings.message(FIRST_ID + 2, chord_data(added)).is_none());
             let mut released = Vec::new();
             assert!(bindings.abort(|id| {
@@ -748,8 +838,10 @@ mod native {
             );
 
             assert_eq!(
-                bindings.prepare([Some(added), None], |_, _| Status::Active),
-                [Status::Active, Status::Disabled]
+                bindings.prepare(fixture_slots([Some(added), None], None), |_, _| {
+                    Status::Active
+                }),
+                fixture_slots([Status::Active, Status::Disabled], Status::Disabled)
             );
             // Durable publication failure takes the same abort path.
             released.clear();
@@ -767,12 +859,17 @@ mod native {
             let first = chord("Ctrl+Shift+F8");
             let second = chord("Ctrl+Shift+F9");
             let mut bindings = Bindings::default();
-            bindings.prepare([Some(first), Some(second)], |_, _| Status::Active);
+            bindings.prepare(fixture_slots([Some(first), Some(second)], None), |_, _| {
+                Status::Active
+            });
             assert!(bindings.commit(11, |_| unreachable!()));
             let previously_queued = bindings.message(FIRST_ID, chord_data(first)).unwrap();
 
             // A meaning-only update holds all native registrations.
-            bindings.prepare([Some(first), Some(second)], |_, _| unreachable!());
+            bindings.prepare(
+                fixture_slots([Some(first), Some(second)], None),
+                |_, _| unreachable!(),
+            );
             assert!(bindings.commit(12, |_| unreachable!()));
             assert_eq!(
                 previously_queued,
@@ -789,7 +886,10 @@ mod native {
                 })
             );
 
-            bindings.prepare([Some(second), Some(first)], |_, _| unreachable!());
+            bindings.prepare(
+                fixture_slots([Some(second), Some(first)], None),
+                |_, _| unreachable!(),
+            );
             assert!(bindings.commit(13, |_| unreachable!()));
             assert_eq!(
                 bindings.message(FIRST_ID, chord_data(first)),
@@ -805,9 +905,13 @@ mod native {
             let first = chord("Ctrl+Shift+F8");
             let provisional = chord("Ctrl+Shift+F9");
             let mut bindings = Bindings::default();
-            bindings.prepare([Some(first), None], |_, _| Status::Active);
+            bindings.prepare(fixture_slots([Some(first), None], None), |_, _| {
+                Status::Active
+            });
             bindings.commit(1, |_| unreachable!());
-            bindings.prepare([Some(provisional), None], |_, _| Status::Active);
+            bindings.prepare(fixture_slots([Some(provisional), None], None), |_, _| {
+                Status::Active
+            });
             assert!(!bindings.abort(|id| {
                 assert_eq!(id, FIRST_ID + 1);
                 false
@@ -831,7 +935,9 @@ mod native {
             let current = chord("Ctrl+Shift+F8");
             let candidate = chord("Ctrl+Shift+F9");
             let mut bindings = Bindings::default();
-            let reported = bindings.prepare([Some(current), None], |_, _| Status::Active);
+            let reported = bindings.prepare(fixture_slots([Some(current), None], None), |_, _| {
+                Status::Active
+            });
             assert!(bindings.commit(1, |_| unreachable!()));
             let reported = Mutex::new(reported);
             let mut prepared = None;
@@ -840,7 +946,7 @@ mod native {
             for posted in [false, true] {
                 let result = submit(
                     &send,
-                    Command::Prepare([Some(candidate), None]),
+                    Command::Prepare(fixture_slots([Some(candidate), None], None)),
                     || posted,
                     Duration::ZERO,
                 );
@@ -848,7 +954,7 @@ mod native {
                 let mut retry_woke = false;
                 let retry = submit(
                     &send,
-                    Command::Prepare([Some(candidate), None]),
+                    Command::Prepare(fixture_slots([Some(candidate), None], None)),
                     || {
                         retry_woke = true;
                         true
@@ -883,14 +989,16 @@ mod native {
             let current = chord("Ctrl+Shift+F8");
             let candidate = chord("Ctrl+Shift+F9");
             let mut bindings = Bindings::default();
-            let reported = bindings.prepare([Some(current), None], |_, _| Status::Active);
+            let reported = bindings.prepare(fixture_slots([Some(current), None], None), |_, _| {
+                Status::Active
+            });
             assert!(bindings.commit(1, |_| unreachable!()));
             let reported = Mutex::new(reported);
             let mut prepared = None;
             let (reply, response) = mpsc::sync_channel(0);
             drop(response);
             let performed = Request {
-                command: Command::Prepare([Some(candidate), None]),
+                command: Command::Prepare(fixture_slots([Some(candidate), None], None)),
                 reply,
                 cancelled: Arc::new(AtomicBool::new(false)),
             };
@@ -922,13 +1030,19 @@ mod native {
             let current = chord("Ctrl+Shift+F8");
             let candidate = chord("Ctrl+Shift+F9");
             let mut bindings = Bindings::default();
-            let old_statuses = bindings.prepare([Some(current), None], |_, _| Status::Active);
+            let old_statuses = bindings
+                .prepare(fixture_slots([Some(current), None], None), |_, _| {
+                    Status::Active
+                });
             assert!(bindings.commit(1, |_| unreachable!()));
             let reported = Mutex::new(old_statuses);
             let (send, receive) = mpsc::sync_channel(1);
 
-            let mut prepared =
-                Some(bindings.prepare([None, Some(candidate)], |_, _| Status::Active));
+            let mut prepared = Some(
+                bindings.prepare(fixture_slots([None, Some(candidate)], None), |_, _| {
+                    Status::Active
+                }),
+            );
             assert!(matches!(
                 submit(&send, Command::Abort, || false, Duration::ZERO),
                 Err(Finish::Unconfirmed)
@@ -955,7 +1069,11 @@ mod native {
                 })
             );
 
-            prepared = Some(bindings.prepare([None, Some(candidate)], |_, _| Status::Active));
+            prepared = Some(
+                bindings.prepare(fixture_slots([None, Some(candidate)], None), |_, _| {
+                    Status::Active
+                }),
+            );
             assert!(matches!(
                 submit(&send, Command::Commit(2), || false, Duration::ZERO),
                 Err(Finish::Unconfirmed)
@@ -976,7 +1094,7 @@ mod native {
             assert_eq!(released, [FIRST_ID]);
             assert_eq!(
                 *reported.lock().unwrap(),
-                [Status::Disabled, Status::Active]
+                fixture_slots([Status::Disabled, Status::Active], Status::Disabled)
             );
             assert_eq!(
                 bindings.message(FIRST_ID + 1, chord_data(candidate)),
@@ -1024,17 +1142,20 @@ mod native {
             };
 
             let chord = Chord::parse("Ctrl+Alt+Shift+F22").unwrap().0;
-            let requested = [Some(chord), None];
+            let requested = fixture_slots([Some(chord), None], None);
             if std::env::var_os(CHILD_MODE).is_some() {
                 let (probe, conflict) = Worker::start(requested, 1, |_| {}).unwrap();
                 assert_eq!(
                     conflict,
-                    [
-                        Status::Conflict {
-                            code: ERROR_HOTKEY_ALREADY_REGISTERED
-                        },
-                        Status::Disabled,
-                    ]
+                    fixture_slots(
+                        [
+                            Status::Conflict {
+                                code: ERROR_HOTKEY_ALREADY_REGISTERED
+                            },
+                            Status::Disabled,
+                        ],
+                        Status::Disabled
+                    )
                 );
                 drop(probe);
                 println!(
@@ -1048,7 +1169,10 @@ mod native {
                 std::io::stdin().read_line(&mut command).unwrap();
                 assert_eq!(command.trim(), "released");
                 let (rebound, statuses) = Worker::start(requested, 1, |_| {}).unwrap();
-                assert_eq!(statuses, [Status::Active, Status::Disabled]);
+                assert_eq!(
+                    statuses,
+                    fixture_slots([Status::Active, Status::Disabled], Status::Disabled)
+                );
                 println!(
                     "post-release registration pid={} thread={}",
                     process::id(),
@@ -1066,7 +1190,7 @@ mod native {
             .unwrap();
             assert_eq!(
                 statuses,
-                [Status::Active, Status::Disabled],
+                fixture_slots([Status::Active, Status::Disabled], Status::Disabled),
                 "fixture chord unavailable, aborting without disturbing the registered owner"
             );
             eprintln!(
@@ -1115,10 +1239,11 @@ mod native {
                 }
             });
             acknowledged.recv_timeout(Duration::from_secs(8)).unwrap();
-            let alternate = [None, Some(chord)];
+            let alternate = fixture_slots([None, Some(chord)], None);
             assert!(matches!(
                 owner.request(Command::Prepare(alternate)),
-                Ok(Reply::Prepared([Status::Disabled, Status::Active]))
+                Ok(Reply::Prepared(states)) if states[0] == Status::Disabled
+                    && states[1] == Status::Active && states[2..].iter().all(|state| *state == Status::Disabled)
             ));
             assert!(matches!(
                 owner.request(Command::Abort),
@@ -1137,7 +1262,8 @@ mod native {
             );
             assert!(matches!(
                 owner.request(Command::Prepare(alternate)),
-                Ok(Reply::Prepared([Status::Disabled, Status::Active]))
+                Ok(Reply::Prepared(states)) if states[0] == Status::Disabled
+                    && states[1] == Status::Active && states[2..].iter().all(|state| *state == Status::Disabled)
             ));
             assert!(matches!(
                 owner.request(Command::Commit(2)),
@@ -1219,8 +1345,8 @@ mod tests {
     fn paused_slots_and_disabled_slots_do_not_report_registration() {
         let chord = Chord::parse("Ctrl+Alt+F9").unwrap().0;
         assert_eq!(
-            Registration::idle([None, Some(chord)], true).statuses(),
-            [Status::Disabled, Status::Paused],
+            Registration::idle(fixture_slots([None, Some(chord)], None), true).statuses(),
+            fixture_slots([Status::Disabled, Status::Paused], Status::Disabled),
         );
     }
 }

@@ -16,7 +16,17 @@ use tauri::{
 const CHANGE_EVENT: &str = "aitsnap-capture-controls-changed";
 const TRAY_ID: &str = "aitsnap-modern";
 const SCHEMA_VERSION: u8 = 1;
-const SLOTS: [&str; 2] = ["主热键", "备用热键"];
+const FIRST_PROFILE_SLOT: usize = 2;
+const SLOTS: hotkey::Slots<&str> = [
+    "主热键",
+    "备用热键",
+    "保存主热键",
+    "保存备用热键",
+    "复制主热键",
+    "复制备用热键",
+    "保存并复制主热键",
+    "保存并复制备用热键",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +53,41 @@ enum Action {
 struct Binding {
     shortcut: String,
     action: Action,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ProfileShortcutGroup {
+    enabled: bool,
+    profile_id: String,
+    primary: String,
+    alternate: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ProfileShortcuts {
+    save: ProfileShortcutGroup,
+    copy: ProfileShortcutGroup,
+    save_and_copy: ProfileShortcutGroup,
+}
+
+impl ProfileShortcuts {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn groups(&self) -> [(Route, &ProfileShortcutGroup); 3] {
+        [
+            (Route::Save, &self.save),
+            (Route::Copy, &self.copy),
+            (Route::SaveAndCopy, &self.save_and_copy),
+        ]
+    }
+
+    fn groups_mut(&mut self) -> [&mut ProfileShortcutGroup; 3] {
+        [&mut self.save, &mut self.copy, &mut self.save_and_copy]
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +162,8 @@ pub struct Preferences {
     schema_version: u8,
     primary: Option<Binding>,
     alternate: Option<Binding>,
+    #[serde(skip_serializing_if = "ProfileShortcuts::is_empty")]
+    profile_shortcuts: ProfileShortcuts,
     start_in_tray: bool,
     minimize_to_tray: bool,
     #[serde(skip_serializing_if = "default_preview_rate")]
@@ -136,6 +183,7 @@ impl Default for Preferences {
                 action: Action::Workbench,
             }),
             alternate: None,
+            profile_shortcuts: ProfileShortcuts::default(),
             start_in_tray: false,
             minimize_to_tray: false,
             preview_fps: 2,
@@ -146,8 +194,31 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    fn bindings(&self) -> [Option<&Binding>; 2] {
-        [self.primary.as_ref(), self.alternate.as_ref()]
+    fn binding(&self, slot: usize) -> Option<Binding> {
+        match slot {
+            0 => return self.primary.clone(),
+            1 => return self.alternate.clone(),
+            _ => (),
+        }
+
+        let index = slot - FIRST_PROFILE_SLOT;
+        let (route, group) = self.profile_shortcuts.groups().get(index / 2).copied()?;
+        let shortcut = if index % 2 == 0 {
+            &group.primary
+        } else {
+            &group.alternate
+        };
+        (group.enabled && !shortcut.is_empty()).then(|| Binding {
+            shortcut: shortcut.clone(),
+            action: Action::Profile {
+                profile_id: group.profile_id.clone(),
+                route,
+            },
+        })
+    }
+
+    fn bindings(&self) -> hotkey::Slots<Option<Binding>> {
+        std::array::from_fn(|slot| self.binding(slot))
     }
 
     fn adopt_legacy_values(
@@ -223,14 +294,14 @@ impl Preferences {
         Ok(Some((settings, startup)))
     }
 
-    fn normalize(&mut self) -> UiResult<[Option<hotkey::Chord>; 2]> {
+    fn normalize(&mut self) -> UiResult<hotkey::Slots<Option<hotkey::Chord>>> {
         if !matches!(self.preview_fps, 1 | 2 | 5) {
             return Err("实时预览速度无效。".into());
         }
         if self.schema_version != SCHEMA_VERSION {
             return Err("工作区使用了未知版本的热键和托盘设置。".into());
         }
-        let mut chords = [None; 2];
+        let mut chords = [None; hotkey::SLOT_COUNT];
         for (slot, binding) in [&mut self.primary, &mut self.alternate]
             .iter_mut()
             .enumerate()
@@ -250,13 +321,57 @@ impl Preferences {
         if chords[0].is_some() && chords[0] == chords[1] {
             return Err("主热键和备用热键必须使用不同的按键组合。".into());
         }
+        for (index, group) in self.profile_shortcuts.groups_mut().into_iter().enumerate() {
+            let first_slot = FIRST_PROFILE_SLOT + index * 2;
+            if (group.enabled || !group.profile_id.is_empty())
+                && !is_capture_profile_id(&group.profile_id)
+            {
+                return Err(format!(
+                    "{}所在分组需要一个已保存的采集配置版本。",
+                    SLOTS[first_slot]
+                ));
+            }
+            for (slot, text) in
+                (first_slot..first_slot + 2).zip([&mut group.primary, &mut group.alternate])
+            {
+                if text.trim().is_empty() {
+                    text.clear();
+                    continue;
+                }
+                let (chord, canonical) = hotkey::Chord::parse(text)
+                    .map_err(|error| format!("{}：{error}", SLOTS[slot]))?;
+                *text = canonical;
+                if group.enabled {
+                    if let Some(previous) = chords[..slot]
+                        .iter()
+                        .position(|value| *value == Some(chord))
+                    {
+                        return Err(format!(
+                            "{}与{}必须使用不同的按键组合。",
+                            SLOTS[slot], SLOTS[previous]
+                        ));
+                    }
+                    chords[slot] = Some(chord);
+                }
+            }
+            if group.enabled
+                && chords[first_slot..first_slot + 2]
+                    .iter()
+                    .all(Option::is_none)
+            {
+                return Err(format!(
+                    "{}所在分组至少需要一个按键组合。",
+                    SLOTS[first_slot]
+                ));
+            }
+        }
         Ok(chords)
     }
 
-    fn profile_missing(&self, workspace: &Workspace) -> [bool; 2] {
+    fn profile_missing(&self, workspace: &Workspace) -> hotkey::Slots<bool> {
         self.bindings().map(|binding| {
-            matches!(binding.map(|binding| &binding.action), Some(Action::Profile {profile_id, ..})
-                if workspace.load_capture_profile(profile_id).is_err())
+            matches!(binding.map(|binding| binding.action), Some(Action::Profile {profile_id, ..})
+                if workspace.load_capture_profile(&profile_id).is_err())
         })
     }
 }
@@ -289,15 +404,15 @@ pub struct Controls {
     preferences: Preferences,
     revision: String,
     paused: bool,
-    registrations: [hotkey::Status; 2],
-    missing_profiles: [bool; 2],
+    registrations: hotkey::Slots<hotkey::Status>,
+    missing_profiles: hotkey::Slots<bool>,
     tray_available: bool,
     load_error: Option<String>,
     notice: Option<String>,
 }
 
 #[derive(Default)]
-struct PendingPresses(Mutex<[Option<hotkey::Trigger>; 2]>);
+struct PendingPresses(Mutex<hotkey::Slots<Option<hotkey::Trigger>>>);
 
 impl PendingPresses {
     // One scheduled callback serves the newest actual press in its slot,
@@ -318,8 +433,8 @@ struct Runtime {
     preferences: Preferences,
     revision: u64,
     paused: bool,
-    chords: [Option<hotkey::Chord>; 2],
-    missing_profiles: [bool; 2],
+    chords: hotkey::Slots<Option<hotkey::Chord>>,
+    missing_profiles: hotkey::Slots<bool>,
     registration: hotkey::Registration,
     closing: bool,
     generation: u64,
@@ -346,7 +461,7 @@ impl Runtime {
                     primary: None,
                     ..Preferences::default()
                 },
-                [None; 2],
+                [None; hotkey::SLOT_COUNT],
                 Some(format!("无法读取热键和托盘设置。已保留原记录。{error}")),
             ),
         };
@@ -427,10 +542,7 @@ impl Runtime {
         if *self.missing_profiles.get(slot)? {
             return None;
         }
-        self.preferences
-            .bindings()
-            .get(slot)?
-            .map(|binding| binding.action.clone())
+        self.preferences.binding(slot).map(|binding| binding.action)
     }
 }
 
@@ -586,9 +698,9 @@ pub async fn update_capture_controls(
 }
 
 fn eligible_chords(
-    chords: [Option<hotkey::Chord>; 2],
-    missing: [bool; 2],
-) -> [Option<hotkey::Chord>; 2] {
+    chords: hotkey::Slots<Option<hotkey::Chord>>,
+    missing: hotkey::Slots<bool>,
+) -> hotkey::Slots<Option<hotkey::Chord>> {
     std::array::from_fn(|slot| chords[slot].filter(|_| !missing[slot]))
 }
 
@@ -652,7 +764,12 @@ enum ForegroundAction {
 }
 
 impl ForegroundAction {
+    fn raises_workbench(&self) -> bool {
+        !matches!(self, Self::Hotkey(trigger) if trigger.slot >= FIRST_PROFILE_SLOT)
+    }
+
     fn activate(self, app: &AppHandle) {
+        let raises_workbench = self.raises_workbench();
         let Some(chrome) = app.try_state::<Chrome>() else {
             return;
         };
@@ -695,7 +812,7 @@ impl ForegroundAction {
         {
             *pending = Some(selection);
         }
-        if let Some(window) = app.get_webview_window("main") {
+        if raises_workbench && let Some(window) = app.get_webview_window("main") {
             let _ = window.show();
             let _ = window.unminimize();
             let _ = window.set_focus();
@@ -1129,6 +1246,66 @@ mod tests {
     }
 
     #[test]
+    fn saved_two_slot_settings_keep_their_serialized_shape() {
+        let old = r#"{"schemaVersion":1,"primary":{"shortcut":"Ctrl+Shift+F8","action":{"kind":"workbench"}},"alternate":null,"startInTray":false,"minimizeToTray":false}"#;
+        let mut settings: Preferences = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            serde_json::from_str::<serde_json::Value>(old).unwrap()
+        );
+        assert!(
+            settings.normalize().unwrap()[FIRST_PROFILE_SLOT..]
+                .iter()
+                .all(Option::is_none)
+        );
+
+        settings.profile_shortcuts.copy.primary = "Alt+F16".into();
+        assert!(
+            settings.normalize().unwrap()[FIRST_PROFILE_SLOT..]
+                .iter()
+                .all(Option::is_none)
+        );
+        let restored: Preferences =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert_eq!(restored.profile_shortcuts.copy.primary, "Alt+F16");
+        assert!(!restored.profile_shortcuts.copy.enabled);
+    }
+
+    #[test]
+    fn enabled_groups_reject_conflicts_missing_profile_id_and_empty_pairs() {
+        let mut settings = Preferences::default();
+        settings.profile_shortcuts.save.enabled = true;
+        assert!(settings.normalize().is_err());
+        settings.profile_shortcuts.save.profile_id = "a".repeat(64);
+        assert!(settings.normalize().is_err());
+        settings.profile_shortcuts.save.primary = "shift + ctrl + f8".into();
+        assert!(settings.normalize().is_err());
+        settings.profile_shortcuts.save.primary = "Alt+F14".into();
+        settings.profile_shortcuts.copy = settings.profile_shortcuts.save.clone();
+        assert!(settings.normalize().is_err());
+        settings.profile_shortcuts.copy.enabled = false;
+        let chords = settings.normalize().unwrap();
+        assert!(chords[2].is_some());
+        assert!(chords[3..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn grouped_shortcuts_do_not_raise_or_focus_the_workbench() {
+        for slot in FIRST_PROFILE_SLOT..hotkey::SLOT_COUNT {
+            let pressed = ForegroundAction::Hotkey(hotkey::Trigger { slot, revision: 0 });
+            assert!(!pressed.raises_workbench());
+        }
+        assert!(ForegroundAction::Show.raises_workbench());
+        assert!(
+            ForegroundAction::Hotkey(hotkey::Trigger {
+                slot: 0,
+                revision: 0
+            })
+            .raises_workbench()
+        );
+    }
+
+    #[test]
     fn duplicate_chords_and_invalid_profile_id_are_rejected() {
         let mut settings = Preferences {
             alternate: Some(Binding {
@@ -1161,7 +1338,8 @@ mod tests {
             .unwrap();
         let mut runtime = Runtime::load(&workspace);
         assert!(runtime.load_error.is_none());
-        assert_eq!(runtime.missing_profiles, [true, false]);
+        let missing: hotkey::Slots<bool> = std::array::from_fn(|slot| slot == 0);
+        assert_eq!(runtime.missing_profiles, missing);
         assert!(runtime.active_action(0, None).is_none());
         let previous_generation = runtime.generation;
         runtime.release();
@@ -1207,16 +1385,46 @@ mod tests {
             )
             .unwrap();
         let action = Action::Profile {
-            profile_id: saved.id,
+            profile_id: saved.id.clone(),
             route: Route::SaveAndCopy,
         };
         let mut preferences = Preferences::default();
         preferences.primary.as_mut().unwrap().action = action.clone();
+        for (index, group) in preferences
+            .profile_shortcuts
+            .groups_mut()
+            .into_iter()
+            .enumerate()
+        {
+            *group = ProfileShortcutGroup {
+                enabled: true,
+                profile_id: saved.id.clone(),
+                primary: format!("Ctrl+Alt+F{}", 13 + index * 2),
+                alternate: format!("Ctrl+Alt+F{}", 14 + index * 2),
+            };
+        }
         workspace
             .save_capture_control_preferences(0, &preferences)
             .unwrap();
         let mut runtime = Runtime::load(&workspace);
         assert_eq!(runtime.active_action(0, None), Some(action));
+        for (index, route) in [Route::Save, Route::Copy, Route::SaveAndCopy]
+            .into_iter()
+            .enumerate()
+        {
+            let first = FIRST_PROFILE_SLOT + index * 2;
+            for slot in first..first + 2 {
+                let intent = Selection::from(runtime.active_action(slot, None).unwrap());
+                assert_eq!(intent.profile_id.as_deref(), Some(saved.id.as_str()));
+                assert_eq!(intent.route, Some(route));
+                // A real press also needs an active worker registration.
+                assert!(
+                    runtime
+                        .active_action(slot, Some(runtime.generation))
+                        .is_none()
+                );
+            }
+        }
         assert!(runtime.ensure_editable().is_ok());
         runtime.shutdown();
         assert!(runtime.active_action(0, None).is_none());

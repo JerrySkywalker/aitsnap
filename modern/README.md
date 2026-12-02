@@ -7,7 +7,7 @@ AITSnap Modern is an independently buildable React and Tauri candidate for x64 W
 1. 刷新显示器，从示意图拖出大致区域，或输入物理像素坐标。负坐标可用于位于主屏左侧或上方的显示器。
 2. 选定范围后，可确认限时实时预览，选择每秒 1、2 或 5 帧，也可打开独立区域预览。AITSnap 窗口应移到预览范围外。正式截图需单独确认。获取正式截图时，应用暂时隐藏自己的可见窗口。
 3. 将原图添加到场景。图层可裁切、旋转、锁定、分组、对齐、等距分布或适配画布。可设置透明或纯色背景，撤销或重做当前编辑，并保存可重开的场景版本。独立场景预览随当前编辑更新，导出 PNG 不覆盖已有文件。
-4. 在「热键和托盘」设置主热键、备用热键及其动作。热键打开工作台或载入采集配置。配置内可选择启动时进入通知区域、最小化时隐藏到通知区域，也可暂停全局热键。截图和复制仍由自己的原生确认框授权。
+4. 在「热键和托盘」设置主热键、备用热键及其动作。另有保存原图、复制一张、保存并复制三组，每组可为同一已保存的采集配置选择主键和备用键。勾选并保存设置后启用该组。分组热键准备选区和输出方式，保留当前前台窗口。切回工作台核对选区、选择复制区域并通过原生对话框确认后采集。设置内也可以调整通知区域行为和暂停全局热键。
 
 ## Local use
 
@@ -15,7 +15,7 @@ Refresh the monitor layout, choose a rectangle in physical pixels, and confirm j
 
 Add saved originals to a scene. Crop, rotate, lock, reorder, align or group layers, distribute them evenly, choose a background, or undo and redo edits. The detached scene viewer follows the current layout using stored originals. Save an editable revision or export to a new local PNG. Reopening a revision checks the original image digests.
 
-Open Capture Controls to configure the primary and secondary shortcuts, pause shortcuts, or restore the workbench from the tray. A shortcut opens the workbench or loads a capture profile. The tray can keep the workbench hidden on launch or minimize and can exit the app. Copy opens a native confirmation with the selected source and a digest of the prepared frame.
+Open Capture Controls to configure the primary and secondary shortcuts, pause shortcuts, or restore the workbench from the tray. The Save, Copy, and Save and Copy groups each accept a primary and alternate shortcut for one saved capture profile. Explicitly enable a group and save the settings before using it. A grouped shortcut prepares the profile and output route while keeping the current foreground window. Return to the workbench to review the regions, choose the copy region if needed, and confirm capture. The tray can keep the workbench hidden on launch or minimize and can exit the app. Copy opens a native confirmation with the selected source and a digest of the prepared frame.
 
 ## Save a copy of an original / 另存原图副本
 
