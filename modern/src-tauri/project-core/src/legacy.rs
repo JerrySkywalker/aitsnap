@@ -4,9 +4,13 @@
 #[cfg(windows)]
 mod context;
 mod contracts;
+mod export_naming;
 mod renderer;
 mod settings;
 pub use crate::capture_profiles::LegacySettingsSource;
+pub use export_naming::{
+    LegacyOriginalExportPreview, LegacyOriginalFormat, LegacyOriginalNameIssue,
+};
 pub use renderer::{LegacyRenderReceipt, render_legacy_scene};
 pub use settings::{LegacyProfilePreview, LegacySettingsPreview};
 

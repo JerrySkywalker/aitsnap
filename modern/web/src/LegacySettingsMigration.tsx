@@ -6,6 +6,13 @@ import type { CaptureRect } from './LiveCapturePreview';
 import { reportLayoutLabels, type ReportLayout, type ReportLayoutReview } from './reportLayoutDraft';
 
 type Source = {archive: string; sha256: string; schemaVersion: number};
+export type {Source as LegacySettingsSource};
+type ExportFormat = "png" | "jpeg" | "bmp";
+const exportNameIssue = {
+  missingTemplate: '归档中没有文件名模板，另存为会建议默认名称。',
+  captureContextRequired: '模板需要原捕获时的结构化上下文，另存为会建议默认名称。',
+  unsupportedTemplate: '模板格式超出可直接使用的范围，另存为会建议默认名称。',
+};
 type Region = {name: string; enabled: boolean; rect: CaptureRect};
 type Profile = {index: number; name: string; regions: Region[]};
 type PreferenceChange<T> = {before: T; after: T; beforeSource: Source | null; afterSource: Source};
@@ -27,6 +34,7 @@ type Review = {
     previewFps: number | null;
     captureContext: {text: string | null; fields: ContextField[]};
     wordReportLayout: ReportLayout | null;
+    originalExport: {format: ExportFormat; suggestedName: string; nameIssue: keyof typeof exportNameIssue | null} | null;
     profiles: Profile[];
     archivedOnly: string[];
   };
@@ -39,12 +47,15 @@ const describeStartup = (enabled: boolean) => enabled ? '进入通知区域' : '
 
 export function LegacySettingsMigration({
   disabled, beginContextReview, beginReportLayoutReview, onPreferencesApplied, onProfileSaved,
+  canExportOriginal, onExportOriginal,
 }: {
   disabled: boolean;
   beginContextReview: () => (text: string) => boolean;
   beginReportLayoutReview: (expected: ReportLayout) => ReportLayoutReview;
   onPreferencesApplied: (revision: string, startup: boolean | undefined) => Promise<void>;
   onProfileSaved: (cueId?: string) => void;
+  canExportOriginal: boolean;
+  onExportOriginal: (source: Source, format: ExportFormat) => void;
 }) {
   const [sources, setSources] = useState<Source[] | null>(null);
   const [selected, setSelected] = useState('');
@@ -59,6 +70,10 @@ export function LegacySettingsMigration({
   const source = sources?.find(item => item.archive === selected);
   const profile = review?.archived.profiles.find(item => String(item.index) === profileIndex);
   const issue = profile && review?.profileIssues[profile.index];
+  const reviewedSource = review?.archived.source;
+  const exportNaming = source && reviewedSource && source.archive === reviewedSource.archive &&
+    source.sha256 === reviewedSource.sha256 && source.schemaVersion === reviewedSource.schemaVersion
+    ? review?.archived.originalExport : null;
 
   const run = async (action: () => Promise<void>) => {
     setWorking(true);
@@ -227,6 +242,14 @@ export function LegacySettingsMigration({
         <legend>Word 报告排版草稿</legend>
         <p>{reportLayoutLabels[review.archived.wordReportLayout]}</p>
         <button type="button" onClick={fillReportLayout}>填入报告排版草稿</button>
+      </fieldset>}
+      {exportNaming && reviewedSource && <fieldset disabled={busy || !canExportOriginal}>
+        <legend>原图副本的归档导出建议</legend>
+        <p>{exportNaming.format.toUpperCase()} · <code>{exportNaming.suggestedName}</code></p>
+        {exportNaming.nameIssue && <p>{exportNameIssue[exportNaming.nameIssue]}</p>}
+        <button type="button" onClick={() => onExportOriginal(reviewedSource, exportNaming.format)}>
+          按归档建议另存所选原图
+        </button>
       </fieldset>}
       <label>旧采集配置<select value={profileIndex} disabled={busy} onChange={event => setProfileIndex(event.target.value)}>
         <option value="">选择一个配置</option>

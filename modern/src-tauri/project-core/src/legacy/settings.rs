@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{ImportReceipt, InputKind, MAX_DOCUMENT_BYTES, MAX_INPUTS, contracts::Settings};
+use super::{
+    ImportReceipt, InputKind, MAX_DOCUMENT_BYTES, MAX_INPUTS,
+    contracts::Settings,
+    export_naming::{LegacyOriginalExportPreview, project_original_export},
+};
 use crate::{
     ProjectError, Workspace,
     capture_profiles::{CaptureProfile, CaptureRegion, LegacySettingsSource},
@@ -21,6 +25,7 @@ pub struct LegacySettingsPreview {
     pub preview_fps: Option<u8>,
     pub capture_context: LegacyCaptureContextPreview,
     pub word_report_layout: Option<ReportLayout>,
+    pub original_export: Option<LegacyOriginalExportPreview>,
     pub profiles: Vec<LegacyProfilePreview>,
     pub archived_only: Vec<String>,
 }
@@ -203,6 +208,7 @@ fn project(
         Some("table") => Some(ReportLayout::Table),
         _ => None,
     };
+    let original_export = project_original_export(&document);
     let mut archived_only: Vec<_> = settings
         .preferences
         .keys()
@@ -210,6 +216,10 @@ fn project(
             "startInTray" => start_in_tray.is_none(),
             "livePreview" => preview_fps.is_none(),
             "wordReport" => word_report_layout.is_none(),
+            "format" => original_export.is_none(),
+            "filenameTemplate" => original_export
+                .as_ref()
+                .is_none_or(|export| export.name_issue.is_some()),
             name if CONTEXT_FIELDS.contains(&name) => {
                 capture_context.text.is_none()
                     || capture_context
@@ -282,6 +292,7 @@ fn project(
         preview_fps,
         capture_context,
         word_report_layout,
+        original_export,
         profiles,
         archived_only,
     })
@@ -654,6 +665,39 @@ mod tests {
     }
 
     #[test]
+    fn explicit_original_export_suggestion_projects_across_legacy_schemas() {
+        for version in 1..=6 {
+            let mut input = fixture(version);
+            input["format"] = json!("JPEG");
+            input["filenameTemplate"] = json!("Readback 2");
+            let preview = projected(input.clone(), version);
+            assert_eq!(preview.source.schema_version, version);
+            assert_eq!(
+                preview.original_export.unwrap().suggested_name,
+                "Readback 2.jpeg"
+            );
+            assert!(
+                !preview
+                    .archived_only
+                    .iter()
+                    .any(|field| field == "filenameTemplate" || field == "format")
+            );
+            input["filenameTemplate"] = json!("{datetime}-{region}");
+            let partial = projected(input, version);
+            assert_eq!(
+                partial.original_export.unwrap().suggested_name,
+                "capture.jpeg"
+            );
+            assert!(
+                partial
+                    .archived_only
+                    .iter()
+                    .any(|field| field == "filenameTemplate")
+            );
+        }
+    }
+
+    #[test]
     fn only_explicit_word_report_layout_values_project_across_legacy_schemas() {
         for version in 1..=6 {
             let base = fixture(version);
@@ -761,6 +805,8 @@ mod tests {
         let archive = workspace.root.child(OsStr::new("legacy"), true).unwrap();
         let mut settings = fixture(6);
         settings["wordReport"]["layout"] = json!("table");
+        settings["format"] = json!("BMP");
+        settings["filenameTemplate"] = json!("Owned fixture");
         let old = serde_json::to_vec(&settings).unwrap();
         let sha256 = storage::sha256(&old);
         let manifest = json!({"schema_version":1,"artifacts":[],
@@ -777,6 +823,17 @@ mod tests {
             .unwrap();
 
         let selection = workspace.legacy_settings_sources().unwrap().remove(0);
+        let export = workspace
+            .preview_legacy_settings(&selection)
+            .unwrap()
+            .original_export
+            .unwrap();
+        assert_eq!(export.suggested_name, "Owned fixture.bmp");
+        let wrong_schema = LegacySettingsSource {
+            schema_version: 5,
+            ..selection.clone()
+        };
+        assert!(workspace.preview_legacy_settings(&wrong_schema).is_err());
         assert_eq!(
             workspace
                 .preview_legacy_settings(&selection)
@@ -811,6 +868,7 @@ mod tests {
         let archived = path.join("legacy").join(&selection.archive);
         assert_eq!(std::fs::read(&archived).unwrap(), old);
         settings["wordReport"]["layout"] = json!("inline");
+        settings["filenameTemplate"] = json!("Changed after selection");
         std::fs::write(&archived, serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(workspace.preview_legacy_settings(&selection).is_err());
         assert!(

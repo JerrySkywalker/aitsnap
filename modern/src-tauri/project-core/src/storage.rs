@@ -58,7 +58,7 @@ fn redirected(metadata: &Metadata) -> bool {
     false
 }
 
-fn validate_component(component: &OsStr) -> Result<(), ProjectError> {
+pub(crate) fn validate_component(component: &OsStr) -> Result<(), ProjectError> {
     let text = component
         .to_str()
         .ok_or(ProjectError::Invalid("path component is not valid Unicode"))?;

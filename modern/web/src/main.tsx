@@ -11,7 +11,7 @@ import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePrevi
 import { CaptureBatchPane } from './CaptureBatchPane';
 import { createProfileLoadOrder, type LegacyProfileCue } from './captureProfileLoad';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
-import { LegacySettingsMigration } from './LegacySettingsMigration';
+import { LegacySettingsMigration, type LegacySettingsSource } from './LegacySettingsMigration';
 import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
 import {
   defaultLayerOptions, fitLayer, groupSelection, isLayerLocked, placeSelection,
@@ -225,6 +225,13 @@ function App() {
     catch (error) { setStatus(message(error)); }
     finally { setBusy(false); }
   };
+  const saveOriginalCopy = (format:OriginalExportFormat, archiveSource?:LegacySettingsSource) => void run(async () => {
+    if (!asset) return;
+    const output = await invoke<ExportReceipt|null>('export_original_copy',{
+      assetId:asset.id, sha256:asset.sha256, format, archiveSource,
+    });
+    setStatus(output ? '已导出原图副本 · '+format.toUpperCase()+' · '+output.bytes+' 字节。' : '已取消导出。');
+  });
   const chooseRegion = (next:Rect) => { setRegion(next); setRegionEpoch(options.layoutEpoch); };
   const capture = () => void run(async () => {
     const result=await invoke<Asset|null>('capture_selected',{rect:region,context,layoutEpoch:regionEpoch});
@@ -297,6 +304,7 @@ function App() {
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
         <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}/>
         <LegacySettingsMigration disabled={busy} beginContextReview={beginContextReview}
+          canExportOriginal={!!asset} onExportOriginal={(source, format) => saveOriginalCopy(format, source)}
           beginReportLayoutReview={expected=>reportLayoutDraft.beginReview(expected,setReportLayout)}
           onPreferencesApplied={async (revision, startup)=>{
           if (startup !== undefined) setLegacyStartup({revision, value:startup});
@@ -320,19 +328,13 @@ function App() {
           await invoke('copy_workspace_image', {source: {kind: 'original', assetId: asset.id}});
           setStatus('所选原图已复制到剪贴板。');
         })}>复制所选原图</button>
-        <label>原图导出格式<select value={originalExportFormat} disabled={busy || !asset}
+        <label>原图导出格式<select aria-label="原图导出格式" value={originalExportFormat} disabled={busy || !asset}
           onChange={event => setOriginalExportFormat(event.target.value as OriginalExportFormat)}>
           <option value="png">PNG（原样）</option>
           <option value="jpeg">JPEG（白底）</option>
           <option value="bmp">BMP</option>
         </select></label>
-        <button type="button" disabled={busy || !asset} onClick={() => void run(async () => {
-          if (!asset) return;
-          const output = await invoke<ExportReceipt|null>('export_original_copy',{
-            assetId:asset.id, sha256:asset.sha256, format:originalExportFormat,
-          });
-          setStatus(output ? '已导出原图副本 · '+originalExportFormat.toUpperCase()+' · '+output.bytes+' 字节。' : '已取消导出。');
-        })}>另存原图副本</button>
+        <button type="button" disabled={busy || !asset} onClick={() => saveOriginalCopy(originalExportFormat)}>另存原图副本</button>
         <div className="assets">{assets.length ? assets.map(entry=>
           <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>
             {entry.context||'截图'} · {entry.width} × {entry.height}
