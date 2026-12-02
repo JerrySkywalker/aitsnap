@@ -908,6 +908,86 @@ fn definitive_create_collision_remains_no_write_across_restart() {
 }
 
 #[cfg(windows)]
+#[test]
+fn confirmed_daily_create_collision_allows_new_target_after_restart() {
+    use aitsnap_project_core::word::{ReportInput, ReportLayout};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let asset = workspace
+        .ingest_rgba(1, 1, &[2, 4, 6, 255], "synthetic daily collision")
+        .unwrap();
+    let inputs = [ReportInput::Original {
+        asset_id: asset.id,
+        caption: "synthetic caption".into(),
+    }];
+    let target = temporary.path().join("AITSnap-20261201-120102000.docx");
+    let successor = temporary.path().join("AITSnap-20261201-120102000-1.docx");
+    let date = "2026-12-01";
+    let queue = workspace.report_queue().unwrap();
+    let enqueue =
+        |queue: &aitsnap_project_core::word::ReportQueue, path: &std::path::Path, mode| {
+            queue.enqueue_daily_items(&inputs, path, mode, ReportLayout::Inline, "", date)
+        };
+    let first = enqueue(&queue, &target, ReportMode::Create).unwrap();
+    assert!(queue.daily_target(date).is_err());
+    assert_eq!(
+        queue
+            .execute_selected(&first.id, &target, &mut RacingCreate { interrupt: false })
+            .unwrap()
+            .state,
+        ReportState::NoWrite
+    );
+    let incumbent = fs::read(&target).unwrap();
+    assert_eq!(incumbent, b"independent winning document");
+    queue.archive(&first.id).unwrap();
+    drop(queue);
+
+    let queue = Workspace::open(temporary.path())
+        .unwrap()
+        .report_queue()
+        .unwrap();
+    let previous = queue.status(&first.id).unwrap();
+    assert_eq!(previous.state, ReportState::NoWrite);
+    assert!(previous.archived);
+    assert_eq!(queue.daily_target(date).unwrap(), None);
+    assert!(enqueue(&queue, &target, ReportMode::Create).is_err());
+
+    let next = enqueue(&queue, &successor, ReportMode::Create).unwrap();
+    let mut worker = SyntheticAdapter::at(temporary.path().join("report-queue"));
+    assert!(
+        queue
+            .execute_selected(&next.id, &target, &mut worker)
+            .is_err()
+    );
+    assert_eq!(worker.calls, 0);
+    assert!(!successor.exists());
+    assert_eq!(
+        queue
+            .execute_selected(&next.id, &successor, &mut worker)
+            .unwrap()
+            .state,
+        ReportState::Committed
+    );
+    assert_eq!(
+        queue.daily_target(date).unwrap(),
+        Some((successor.clone(), ReportMode::Append))
+    );
+    assert!(enqueue(&queue, &target, ReportMode::Append).is_err());
+
+    let append = enqueue(&queue, &successor, ReportMode::Append).unwrap();
+    assert_eq!(
+        queue
+            .execute_selected(&append.id, &successor, &mut worker)
+            .unwrap()
+            .state,
+        ReportState::Committed
+    );
+    assert_eq!(worker.calls, 2);
+    assert_eq!(fs::read(&target).unwrap(), incumbent);
+}
+
+#[cfg(windows)]
 fn old_prepared_record(root: &std::path::Path, job: &ReportJob, keep_identity: bool) {
     let journal = root.join("report-queue");
     let queued = journal.join(format!("{}.queued.json", job.id));

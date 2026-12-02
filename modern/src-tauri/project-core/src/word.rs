@@ -367,7 +367,7 @@ impl ReportQueue {
         self.enqueue_selected(input, target.as_ref(), mode, layout, heading, None)
     }
 
-    /// The first explicitly chosen target for a date is retained in the journal.
+    /// The first explicitly chosen daily target stays bound unless a create collision is confirmed.
     pub fn enqueue_daily_items(
         &self,
         input: &[ReportInput],
@@ -395,9 +395,12 @@ impl ReportQueue {
         date: &str,
         executing: Option<&str>,
     ) -> Result<Option<DailyTarget>, ProjectError> {
-        let mut reports = entries
-            .iter()
-            .filter(|status| status.job.daily_date.as_deref() == Some(date));
+        let mut reports = entries.iter().filter(|status| {
+            // NoWrite is only returned for a proven create collision. An older recovered
+            // marker without proof is still Uncertain and must retain the target binding.
+            status.job.daily_date.as_deref() == Some(date)
+                && !(status.job.mode == ReportMode::Create && status.state == ReportState::NoWrite)
+        });
         let Some(first) = reports.next() else {
             return Ok(None);
         };
@@ -418,7 +421,7 @@ impl ReportQueue {
                         "daily report commit has no output digest",
                     ))?);
                 }
-                ReportState::Cancelled | ReportState::RolledBack | ReportState::NoWrite => (),
+                ReportState::Cancelled | ReportState::RolledBack => (),
                 ReportState::Queued if executing == Some(status.job.id.as_str()) => (),
                 _ => {
                     return Err(ProjectError::Conflict(
