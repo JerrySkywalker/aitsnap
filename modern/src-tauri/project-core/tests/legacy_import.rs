@@ -140,7 +140,7 @@ fn archived_report_date_requires_the_exact_manifest_original_and_receipt() {
     fs::write(&archived_original, &image).unwrap();
 
     let receipt_path = destination.join("legacy/receipt.json");
-    let mut altered_receipt = serde_json::to_value(receipt).unwrap();
+    let mut altered_receipt = serde_json::to_value(&receipt).unwrap();
     altered_receipt["sources"][0]["details"]["old_created_at_utc"] =
         json!("2024-01-02T12:01:02.000Z");
     put(&receipt_path, altered_receipt);
