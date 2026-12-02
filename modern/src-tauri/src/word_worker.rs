@@ -2,7 +2,9 @@
 
 //! Private staged protocol for the packaged interactive-user COM STA subprocess.
 
-use super::word_stage::{PrivateStage, STAGE_PREFIX};
+#[cfg(test)]
+use super::word_stage::PrivateStage;
+use super::word_stage::STAGE_PREFIX;
 use aitsnap_project_core::word::{ReportLayout, ReportScratch, report_digest};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -128,8 +130,9 @@ pub fn stage_name(path: &Path) -> Option<String> {
     (identity.len() == 32 && lower_hex(identity)).then(|| name.to_owned())
 }
 
-pub fn new_stage(parent: &Path) -> io::Result<PrivateStage> {
-    PrivateStage::create(parent)
+#[cfg(test)]
+fn new_stage(parent: &Path) -> io::Result<PrivateStage> {
+    PrivateStage::create(&ReportScratch::open(parent).map_err(io::Error::other)?)
 }
 
 pub fn image_name(index: usize) -> String {

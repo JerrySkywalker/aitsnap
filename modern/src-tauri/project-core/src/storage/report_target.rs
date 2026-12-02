@@ -322,13 +322,39 @@ pub(crate) fn same_folder(
 /// Existing staging directories and files are accessed via local pinned handles.
 pub struct ReportScratch {
     directory: Arc<Directory>,
+    created_stage: bool,
 }
 
 impl ReportScratch {
+    pub(crate) fn from_directory(directory: Arc<Directory>) -> Self {
+        Self {
+            directory,
+            created_stage: false,
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self, ProjectError> {
+        Ok(Self::from_directory(Directory::open(path, false)?))
+    }
+
+    /// Create an exclusively named, protected child from this live directory.
+    pub fn create_private_child(&self, name: &str) -> Result<Self, ProjectError> {
         Ok(Self {
-            directory: Directory::open(path, false)?,
+            directory: self
+                .directory
+                .create_private_report_stage(OsStr::new(name))?,
+            created_stage: true,
         })
+    }
+
+    /// Remove the exact child created by this handle if empty. Preserve any recovery files.
+    pub fn discard_empty_child(self) -> Result<(), ProjectError> {
+        if !self.created_stage {
+            return Err(ProjectError::Invalid(
+                "Word stage was not created by this capability",
+            ));
+        }
+        self.directory.discard_private_report_stage()
     }
 
     pub fn path(&self) -> &Path {
