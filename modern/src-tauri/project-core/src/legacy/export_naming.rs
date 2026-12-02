@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    ImportReceipt, MAX_DOCUMENT_BYTES, settings::verified_settings, verified_artifact_path,
-    verify_migrated_original,
+    ImportReceipt, MAX_DOCUMENT_BYTES, settings::verified_settings, verified_imported_original,
 };
 use crate::{ProjectError, Workspace, storage};
 use serde::Serialize;
@@ -86,66 +85,14 @@ impl Workspace {
         let mut suggestion = verified_settings(&archive, &receipt, source)?.original_export;
         if let Some(naming) = &mut suggestion
             && naming.name_issue == Some(LegacyOriginalNameIssue::CaptureContextRequired)
-            && let Some(name) =
-                imported_basename(self, &archive, &receipt, id, digest, naming.format)?
+            && let Some(binding) = verified_imported_original(self, &archive, &receipt, id, digest)?
+            && let Some(name) = safe_historical_basename(&binding.relative_path, naming.format)
         {
-            naming.suggested_name = name;
+            naming.suggested_name = name.to_owned();
             naming.name_issue = None;
         }
         Ok(suggestion)
     }
-}
-
-fn imported_basename(
-    workspace: &Workspace,
-    archive: &storage::Directory,
-    receipt: &ImportReceipt,
-    id: &str,
-    digest: &str,
-    format: LegacyOriginalFormat,
-) -> Result<Option<String>, ProjectError> {
-    let invalid = || ProjectError::Integrity("selected original legacy import binding is invalid");
-    let mut candidates = receipt
-        .artifacts
-        .iter()
-        .enumerate()
-        .filter(|(_, artifact)| artifact.modern_asset_id.as_deref() == Some(id));
-    let Some((ordinal, artifact)) = candidates.next() else {
-        return Ok(None);
-    };
-    if candidates.next().is_some()
-        || artifact.kind != "ORIGINAL"
-        || artifact.modern_sha256.as_deref() != Some(digest)
-    {
-        return Err(invalid());
-    }
-    let relative = verified_artifact_path(archive, receipt, Some(ordinal))?.ok_or_else(invalid)?;
-    if !artifact.source_digest_was_declared {
-        return Ok(None);
-    }
-    let record = verify_migrated_original(archive, artifact, workspace, id, digest)?;
-    let region = artifact.region_id.as_deref().ok_or_else(invalid)?;
-    let expected_context = format!("Legacy batch {} / {region}", artifact.batch_id);
-    // The manifest walk verified these identities. A peer Modern digest cannot disambiguate this label.
-    let ambiguous_context = receipt
-        .artifacts
-        .iter()
-        .filter(|candidate| {
-            candidate.kind == "ORIGINAL"
-                && candidate
-                    .region_id
-                    .as_deref()
-                    .is_some_and(|candidate_region| {
-                        format!("Legacy batch {} / {candidate_region}", candidate.batch_id)
-                            == expected_context
-                    })
-        })
-        .nth(1)
-        .is_some();
-    if record.context != expected_context || ambiguous_context {
-        return Err(invalid());
-    }
-    Ok(safe_historical_basename(&relative, format).map(str::to_owned))
 }
 
 fn safe_historical_basename(relative: &str, format: LegacyOriginalFormat) -> Option<&str> {

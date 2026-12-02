@@ -458,6 +458,48 @@ fn windows_report_append_preserves_security_stream_by_refusing_to_copy() {
 }
 
 #[test]
+fn daily_archive_date_refuses_a_changed_or_mixed_original_before_queueing() {
+    use aitsnap_project_core::word::{DailyReportDate, ReportInput, ReportLayout};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(temporary.path()).unwrap();
+    let original = workspace
+        .ingest_rgba(1, 1, &[35, 120, 210, 255], "synthetic")
+        .unwrap();
+    let input = ReportInput::Original {
+        asset_id: original.id,
+        caption: "archive".into(),
+    };
+    let queue = workspace.report_queue().unwrap();
+    let target = temporary.path().join("selected.docx");
+    let day = "2024-01-01";
+    let enqueue = |inputs: &[ReportInput], digest: &str| {
+        queue.enqueue_daily_items_for_date(
+            inputs,
+            &target,
+            ReportMode::Create,
+            ReportLayout::Inline,
+            "",
+            DailyReportDate {
+                day,
+                original_sha256: Some(digest),
+            },
+        )
+    };
+    assert!(enqueue(std::slice::from_ref(&input), &"0".repeat(64)).is_err());
+    assert!(enqueue(&[input.clone(), input.clone()], &original.sha256).is_err());
+    assert!(queue.list().unwrap().is_empty());
+    assert_eq!(queue.daily_target(day).unwrap(), None);
+    assert!(!target.exists());
+
+    let job = enqueue(&[input], &original.sha256).unwrap();
+    assert_eq!(job.daily_date.as_deref(), Some(day));
+    assert_eq!(job.source_sha256, original.sha256);
+    assert_eq!(queue.list().unwrap().len(), 1);
+    assert!(!target.exists());
+}
+
+#[test]
 fn daily_route_survives_restart_and_cancelled_reports_cannot_start() {
     use aitsnap_project_core::word::{ReportInput, ReportLayout};
 

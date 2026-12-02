@@ -9,11 +9,12 @@ use crate::{
 };
 use aitsnap_project_core::{
     ProjectError,
-    legacy::LegacySettingsSource,
+    legacy::{LegacyOriginalBatchDate, LegacySettingsSource},
     word::{
-        PreparedImage, PreparedReport, ReportInput, ReportJob, ReportLayout, ReportMode,
-        ReportPublicationOutcome, ReportQueue, ReportScratch, ReportState, ReportStatus,
-        WordAdapter, WordCommit, WordMutationFailure, WordPreflightFailure, report_digest,
+        DailyReportDate, PreparedImage, PreparedReport, ReportInput, ReportJob, ReportLayout,
+        ReportMode, ReportPublicationOutcome, ReportQueue, ReportScratch, ReportState,
+        ReportStatus, WordAdapter, WordCommit, WordMutationFailure, WordPreflightFailure,
+        report_digest,
     },
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
@@ -24,7 +25,16 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
-use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+use windows_sys::Win32::{
+    Foundation::{FILETIME, SYSTEMTIME},
+    System::{
+        SystemInformation::GetLocalTime,
+        Time::{
+            DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
+            SystemTimeToTzSpecificLocalTimeEx,
+        },
+    },
+};
 
 const WORD_PREFLIGHT: Duration = Duration::from_secs(20);
 const WORD_SAVE: Duration = Duration::from_secs(90);
@@ -236,6 +246,69 @@ fn legacy_report_name(time: SYSTEMTIME) -> String {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ArchivedReportDate {
+    source: LegacyOriginalBatchDate,
+    local_day: String,
+    filename: String,
+}
+
+fn archived_utc_time(stamp: &str) -> Option<SYSTEMTIME> {
+    let shape = b"dddd-dd-ddTdd:dd:dd.dddZ";
+    if stamp.len() != shape.len()
+        || stamp.bytes().zip(shape).any(|(byte, expected)| {
+            if *expected == b'd' {
+                !byte.is_ascii_digit()
+            } else {
+                byte != *expected
+            }
+        })
+    {
+        return None;
+    }
+    let part = |start, stop| stamp.get(start..stop)?.parse::<u16>().ok();
+    let time = SYSTEMTIME {
+        wYear: part(0, 4)?,
+        wMonth: part(5, 7)?,
+        wDay: part(8, 10)?,
+        wHour: part(11, 13)?,
+        wMinute: part(14, 16)?,
+        wSecond: part(17, 19)?,
+        wMilliseconds: part(20, 23)?,
+        ..Default::default()
+    };
+    let mut validated = FILETIME::default();
+    // Win32 validates the calendar instant before it is used for the local-day conversion.
+    (unsafe { SystemTimeToFileTime(&time, &mut validated) } != 0).then_some(time)
+}
+
+fn archived_report_date(app: &AppHandle, inputs: &[ReportInput]) -> UiResult<ArchivedReportDate> {
+    let [ReportInput::Original { asset_id, .. }] = inputs else {
+        return Err("旧批次日期仅适用于一张经核验的归档原图。".into());
+    };
+    let source = app
+        .state::<Project>()
+        .workspace
+        .legacy_original_batch_date(asset_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("所选原图缺少可核对的旧批次日期。")?;
+    let utc = archived_utc_time(&source.created_at_utc)
+        .ok_or("旧批次时间不是可核对的 UTC 日期和时间。")?;
+    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+    let mut local = SYSTEMTIME::default();
+    if unsafe { GetDynamicTimeZoneInformation(&mut zone) } == u32::MAX
+        || unsafe { SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) } == 0
+        || local.wYear > 9999
+    {
+        return Err("无法将旧批次时间转换为本机日期。".into());
+    }
+    Ok(ArchivedReportDate {
+        source,
+        local_day: format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay),
+        filename: legacy_report_name(local),
+    })
+}
+
 fn verify_legacy_automatic_name(app: &AppHandle, source: &LegacySettingsSource) -> UiResult<()> {
     let reviewed = app
         .state::<Project>()
@@ -370,11 +443,21 @@ pub async fn report_enqueue(
     items: Vec<ReportInput>,
     daily_name: Option<String>,
     legacy_automatic_source: Option<LegacySettingsSource>,
+    use_archived_batch_date: Option<bool>,
 ) -> UiResult<Option<ReportRow>> {
     background(move || {
         if items.is_empty() || items.len() > 16 {
             return Err("请选择 1 至 16 项报告图像。".into());
         }
+        let archived = if use_archived_batch_date.unwrap_or(false) {
+            if window.label() != "main" || daily_name.is_some() || legacy_automatic_source.is_some()
+            {
+                return Err("请选择一种日报日期来源。".into());
+            }
+            Some(archived_report_date(&app, &items)?)
+        } else {
+            None
+        };
         let legacy_name = if let Some(source) = &legacy_automatic_source {
             if window.label() != "main" || mode != ReportMode::Create || daily_name.is_some() {
                 return Err("旧版文件名建议仅适用于工作台创建单独的 DOCX。".into());
@@ -392,6 +475,10 @@ pub async fn report_enqueue(
             .as_deref()
             .map(|name| daily_date(name).ok_or(String::from("无效的每日报告日期。")))
             .transpose()?;
+        let date = archived
+            .as_ref()
+            .map(|review| review.local_day.as_str())
+            .or(date);
         let route = date
             .map(|day| queue.daily_target(day))
             .transpose()
@@ -402,18 +489,43 @@ pub async fn report_enqueue(
         let suggested = known_target.map(file_label);
         let name = suggested
             .as_deref()
+            .or(archived.as_ref().map(|review| review.filename.as_str()))
             .or(daily_name.as_deref())
             .or(legacy_name.as_deref())
             .unwrap_or("AITSnap.docx");
-        let Some(path) = choose(&window, "选择本机 Word 报告", mode, name) else {
+        let title = archived
+            .as_ref()
+            .map(|review| format!("选择本机 Word 报告 · 旧批次日期 {}", review.local_day));
+        let Some(path) = choose(
+            &window,
+            title.as_deref().unwrap_or("选择本机 Word 报告"),
+            mode,
+            name,
+        ) else {
             return Ok(None);
         };
         if let Some(source) = &legacy_automatic_source {
             verify_legacy_automatic_name(&app, source)?;
         }
-        let job = match date {
-            Some(day) => queue.enqueue_daily_items(&items, &path, mode, layout, &heading, day),
-            None => queue.enqueue_items(&items, path, mode, layout, &heading),
+        let job = if let Some(review) = &archived {
+            if &archived_report_date(&app, &items)? != review {
+                return Err("旧批次日期或归档原图已更改。请重新核对选择。".into());
+            }
+            queue.enqueue_daily_items_for_date(
+                &items,
+                &path,
+                mode,
+                layout,
+                &heading,
+                DailyReportDate {
+                    day: &review.local_day,
+                    original_sha256: Some(&review.source.asset_sha256),
+                },
+            )
+        } else if let Some(day) = date {
+            queue.enqueue_daily_items(&items, &path, mode, layout, &heading, day)
+        } else {
+            queue.enqueue_items(&items, path, mode, layout, &heading)
         }
         .map_err(|error| error.to_string())?;
         Ok(Some(row(ReportStatus {
@@ -555,6 +667,25 @@ mod tests {
             "AITSnap-2026-12-01.docx/extra",
         ] {
             assert_eq!(daily_date(name), None);
+        }
+    }
+
+    #[test]
+    fn archived_report_time_requires_exact_qt_utc_and_a_real_calendar_instant() {
+        let time = archived_utc_time("2024-02-29T23:59:58.007Z").unwrap();
+        assert_eq!((time.wYear, time.wMonth, time.wDay), (2024, 2, 29));
+        assert_eq!(
+            (time.wHour, time.wMinute, time.wSecond, time.wMilliseconds),
+            (23, 59, 58, 7)
+        );
+        for invalid in [
+            "2023-02-29T23:59:58.007Z",
+            "2024-02-29T24:00:00.000Z",
+            "2024-02-29T23:59:58.007",
+            "2024-02-29T23:59:58Z",
+            "2024-02-29T23:59:58.007+00:00",
+        ] {
+            assert!(archived_utc_time(invalid).is_none(), "{invalid}");
         }
     }
 

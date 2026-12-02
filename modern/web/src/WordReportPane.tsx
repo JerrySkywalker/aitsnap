@@ -39,12 +39,15 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
   const [mode,setMode]=useState<Mode>('create');
 
   const [daily,setDaily]=useState(false);
+  const [archivedDateItem,setArchivedDateItem]=useState<number|null>(null);
   const [heading,setHeading]=useState('');
   const [status,setStatus]=useState('');
   const [busy,setBusy]=useState(false);
   const [includeArchived,setIncludeArchived]=useState(false);
   const locked=useRef(false);
   const nextId=useRef(0);
+  const archiveDateAvailable=daily && items.length===1 && items[0].source.kind==='original';
+  const useArchivedBatchDate=archiveDateAvailable && archivedDateItem===items[0].id;
 
   const run=async(operation:()=>Promise<void>)=>{
     if(locked.current) return;
@@ -63,6 +66,7 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
   },[includeArchived]);
   const add=(source:Source,label:string)=>{
     const id=nextId.current++;
+    setArchivedDateItem(null);
     setItems(previous=>previous.length<16?[...previous,{id,source,label}]:previous);
   };
   const move=(index:number,step:number)=>{
@@ -75,11 +79,13 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
   const enqueue=(legacyAutomaticSource: LegacySettingsSource | null)=>void run(async()=>{
     onQueueDraft();
     const result=await invoke<Report|null>('report_enqueue',{
-      mode,layout,heading,items:items.map(item=>item.source),dailyName:daily?dailyName():null,legacyAutomaticSource,
+      mode,layout,heading,items:items.map(item=>item.source),
+      dailyName:daily&&!useArchivedBatchDate?dailyName():null,legacyAutomaticSource,useArchivedBatchDate,
     });
     if(result){
       if(legacyAutomaticSource)onLegacyWordNameUsed(legacyAutomaticSource);
       setItems([]);
+      setArchivedDateItem(null);
       await refresh();
       setStatus('报告已排队，请重新选择同一目标执行。');
     }else{
@@ -135,7 +141,12 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
         <option value="inline">{reportLayoutLabels.inline}</option>
         <option value="table">{reportLayoutLabels.table}</option>
       </select></label>
-      <label><input type="checkbox" checked={daily} disabled={busy} onChange={event=>setDaily(event.target.checked)}/> 使用每日报告目标</label>
+      <label><input type="checkbox" checked={daily} disabled={busy} onChange={event=>{
+        setDaily(event.target.checked);
+        if(!event.target.checked)setArchivedDateItem(null);
+      }}/> 使用每日报告目标</label>
+      {archiveDateAvailable && <label><input type="checkbox" checked={useArchivedBatchDate} disabled={busy}
+        onChange={event=>setArchivedDateItem(event.target.checked?items[0].id:null)}/> 使用归档原图的旧批次日期</label>}
     </div>
     <div className="actions">
       <button type="button" className="primary" disabled={busy||!items.length} onClick={()=>enqueue(null)}>选择 DOCX 并排队</button>

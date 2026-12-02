@@ -12,6 +12,8 @@
 
 预览含明确自动报告模式的旧设置后，可将文件名建议带到报告草稿。创建单独文档时，选择“按旧版文件名建议选择新 DOCX”。应用按本机当前时间建议旧版格式的名称，保存位置由您在系统对话框中选择。报告排队后，执行时仍需重新选择同一目标并确认。
 
+如果报告只有一张从旧批次导入且通过校验的原图，可在每日目标下明确选择“使用归档原图的旧批次日期”。原生文件对话框显示换算后的 Windows 本机日期。校验失败时应用拒绝排队。日期只影响建议文件名和每日目标，仍须自行选择 `.docx` 并在执行前重新确认。
+
 ## Use
 
 1. Add captured originals and rendered scene snapshots in the reporting pane. Adjust order, captions and heading, then choose a single column or a two-column table. Pictures are embedded. The daily option suggests a name using the local date and remembers the first confirmed destination for that date. Both queueing and execution compare the recorded predecessor SHA-256 to the latest committed daily document. A previously restored or edited copy fails this check. Queued reports can be cancelled. Committed, cancelled, restored and confirmed no-write records can be archived.
@@ -23,6 +25,8 @@
 An append gives Word a private working copy. The host checks the selected file’s identity and keeps its open handle exclusive. It preserves the full original under `.aitsnap-original-<job-id>.docx` before publishing the verified result without overwriting another arrival. Interrupted publication can leave this recoverable original next to the target. Files with incompatible access, restrictive attributes or multiple links are rejected. The append sequence uses two individually checked renames and may leave the target name briefly vacant.
 
 After previewing archived settings with explicit automatic report mode, bring the filename suggestion into the draft. For a standalone report, choose the legacy filename suggestion action. It suggests a name in the legacy format using the current local time on the computer. Choose the location in the native dialog, then select that same target again and confirm when running the queued report.
+
+For a daily report containing one verified original from an archived batch, you can explicitly choose the archived batch date. The native file dialog shows the date in the active Windows time zone. Verification failure prevents queueing. This changes the suggested basename and daily target date. Choose the DOCX yourself and confirm the same target before execution.
 
 ## Worker and local data
 

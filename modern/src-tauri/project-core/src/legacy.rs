@@ -524,25 +524,60 @@ pub fn import_new(_inputs: &[Input], _destination: &Path) -> Result<ImportReceip
     ))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct LegacyOriginalBatchDate {
+    pub created_at_utc: String,
+    pub asset_sha256: String,
+    manifest_sha256: String,
+    original_sha256: String,
+}
+
+struct VerifiedOriginalManifest {
+    relative_path: String,
+    batch_date: Option<LegacyOriginalBatchDate>,
+}
+
+impl Workspace {
+    /// Look up the capture time for one original linked by a verified legacy import.
+    pub fn legacy_original_batch_date(
+        &self,
+        id: &str,
+    ) -> Result<Option<LegacyOriginalBatchDate>, ProjectError> {
+        let original = self.read_asset(id)?;
+        let archive = match self.root.child(OsStr::new("legacy"), false) {
+            Ok(archive) => archive,
+            Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let receipt: ImportReceipt = archive.read_json("receipt.json", MAX_DOCUMENT_BYTES)?;
+        Ok(
+            verified_imported_original(self, &archive, &receipt, id, &original.sha256)?
+                .and_then(|source| source.batch_date),
+        )
+    }
+}
+
 fn verify_receipt_bindings(
     archive: &storage::Directory,
     receipt: &ImportReceipt,
 ) -> Result<(), ProjectError> {
-    verified_artifact_path(archive, receipt, None).map(drop)
+    verified_artifact_manifest(archive, receipt, None).map(drop)
 }
 
-fn verified_artifact_path(
+fn verified_artifact_manifest(
     archive: &storage::Directory,
     receipt: &ImportReceipt,
     select: Option<usize>,
-) -> Result<Option<String>, ProjectError> {
+) -> Result<Option<VerifiedOriginalManifest>, ProjectError> {
     let invalid = || ProjectError::Integrity("legacy artifact does not match its capture manifest");
     if receipt.schema_version != 1 || !(1..=MAX_INPUTS).contains(&receipt.sources.len()) {
         return Err(invalid());
     }
 
     let mut rows = receipt.artifacts.iter().enumerate();
-    let mut path = None;
+    let mut selected = None;
     let mut batches = HashSet::new();
     for (index, source) in receipt.sources.iter().enumerate() {
         if source.archive != format!("document-{:04}.json", index + 1) {
@@ -587,14 +622,27 @@ fn verified_artifact_path(
                 if source.legacy_schema != batch.schema_version || expected.kind != "ORIGINAL" {
                     return Err(invalid());
                 }
-                path = expected.relative_path.clone();
+                let relative_path = expected.relative_path.clone().ok_or_else(invalid)?;
+                let asset_sha256 = actual.modern_sha256.clone().ok_or_else(invalid)?;
+                let batch_date = (source.details["old_created_at_utc"].as_str()
+                    == Some(batch.created_at_utc.as_str()))
+                .then(|| LegacyOriginalBatchDate {
+                    created_at_utc: batch.created_at_utc.clone(),
+                    asset_sha256,
+                    manifest_sha256: source.sha256.clone(),
+                    original_sha256: actual.source_sha256.clone(),
+                });
+                selected = Some(VerifiedOriginalManifest {
+                    relative_path,
+                    batch_date,
+                });
             }
         }
     }
-    if rows.next().is_some() || (select.is_some() && path.is_none()) {
+    if rows.next().is_some() || (select.is_some() && selected.is_none()) {
         return Err(invalid());
     }
-    Ok(path)
+    Ok(selected)
 }
 
 fn verify_migrated_original(
@@ -617,6 +665,58 @@ fn verify_migrated_original(
         ));
     }
     Ok(record)
+}
+
+fn verified_imported_original(
+    workspace: &Workspace,
+    archive: &storage::Directory,
+    receipt: &ImportReceipt,
+    id: &str,
+    digest: &str,
+) -> Result<Option<VerifiedOriginalManifest>, ProjectError> {
+    let invalid = || ProjectError::Integrity("selected original legacy import binding is invalid");
+    let mut candidates = receipt
+        .artifacts
+        .iter()
+        .enumerate()
+        .filter(|(_, artifact)| artifact.modern_asset_id.as_deref() == Some(id));
+    let Some((ordinal, artifact)) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some()
+        || artifact.kind != "ORIGINAL"
+        || artifact.modern_sha256.as_deref() != Some(digest)
+    {
+        return Err(invalid());
+    }
+    let manifest =
+        verified_artifact_manifest(archive, receipt, Some(ordinal))?.ok_or_else(invalid)?;
+    if !artifact.source_digest_was_declared {
+        return Ok(None);
+    }
+    let record = verify_migrated_original(archive, artifact, workspace, id, digest)?;
+    let region = artifact.region_id.as_deref().ok_or_else(invalid)?;
+    let expected_context = format!("Legacy batch {} / {region}", artifact.batch_id);
+    // The manifest walk verified these identities. A peer Modern digest cannot disambiguate this label.
+    let ambiguous_context = receipt
+        .artifacts
+        .iter()
+        .filter(|candidate| {
+            candidate.kind == "ORIGINAL"
+                && candidate
+                    .region_id
+                    .as_deref()
+                    .is_some_and(|candidate_region| {
+                        format!("Legacy batch {} / {candidate_region}", candidate.batch_id)
+                            == expected_context
+                    })
+        })
+        .nth(1)
+        .is_some();
+    if record.context != expected_context || ambiguous_context {
+        return Err(invalid());
+    }
+    Ok(Some(manifest))
 }
 
 pub fn inspect(workspace: &Path) -> Result<Vec<u8>, ProjectError> {

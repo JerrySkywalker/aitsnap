@@ -52,6 +52,13 @@ pub enum ReportInput {
     Composite { scene: Scene, caption: String },
 }
 
+/// Daily routing date and the original digest shown in an archived-date review, when used.
+#[derive(Clone, Copy)]
+pub struct DailyReportDate<'a> {
+    pub day: &'a str,
+    pub original_sha256: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReportItem {
@@ -377,7 +384,29 @@ impl ReportQueue {
         heading: &str,
         date: &str,
     ) -> Result<ReportJob, ProjectError> {
-        check_daily_date(date)?;
+        self.enqueue_daily_items_for_date(
+            input,
+            target,
+            mode,
+            layout,
+            heading,
+            DailyReportDate {
+                day: date,
+                original_sha256: None,
+            },
+        )
+    }
+
+    pub fn enqueue_daily_items_for_date(
+        &self,
+        input: &[ReportInput],
+        target: &Path,
+        mode: ReportMode,
+        layout: ReportLayout,
+        heading: &str,
+        date: DailyReportDate<'_>,
+    ) -> Result<ReportJob, ProjectError> {
+        check_daily_date(date.day)?;
         self.enqueue_selected(input, target, mode, layout, heading, Some(date))
     }
 
@@ -459,8 +488,15 @@ impl ReportQueue {
         mode: ReportMode,
         layout: ReportLayout,
         heading: &str,
-        daily_date: Option<&str>,
+        daily: Option<DailyReportDate<'_>>,
     ) -> Result<ReportJob, ProjectError> {
+        let daily_date = daily.map(|date| date.day);
+        let original_sha256 = daily.and_then(|date| date.original_sha256);
+        if original_sha256.is_some() && !matches!(input, [ReportInput::Original { .. }]) {
+            return Err(ProjectError::Invalid(
+                "archived report date requires one original",
+            ));
+        }
         check_context(heading)?;
         if input.is_empty() || input.len() > MAX_REPORT_ITEMS {
             return Err(ProjectError::Invalid(
@@ -499,6 +535,9 @@ impl ReportQueue {
                 ReportInput::Original { asset_id, caption } => {
                     check_context(caption)?;
                     let (asset, png) = self.workspace.read_original(asset_id)?;
+                    if original_sha256.is_some_and(|digest| digest != asset.sha256) {
+                        return Err(ProjectError::Conflict("archived report original changed"));
+                    }
                     (
                         ReportItem {
                             asset_id: Some(asset.id),

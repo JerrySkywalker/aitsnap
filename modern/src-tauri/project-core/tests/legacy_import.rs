@@ -84,6 +84,98 @@ fn batch(id: &str, layout: &str, name: &str, sha: &str) -> Value {
 }
 
 #[test]
+fn archived_report_date_requires_the_exact_manifest_original_and_receipt() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let image = encode(ImageFormat::Png);
+    fs::write(root.join("original.png"), &image).unwrap();
+    let manifest = root.join("batch.json");
+    let batch_doc = batch("historical-dated", "batch", "original.png", &digest(&image));
+    put(&manifest, batch_doc.clone());
+    let destination = root.join("Modern");
+    let receipt = import_new(
+        &[Input {
+            kind: InputKind::Batch,
+            path: manifest,
+        }],
+        &destination,
+    )
+    .unwrap();
+    let workspace = Workspace::open(&destination).unwrap();
+    let original = &receipt.artifacts[0];
+    let id = original.modern_asset_id.as_deref().unwrap();
+    let date = || workspace.legacy_original_batch_date(id);
+    let reviewed = date().unwrap().unwrap();
+    assert_eq!(reviewed.created_at_utc, "2024-01-01T12:01:02.000Z");
+    assert_eq!(
+        reviewed.asset_sha256,
+        original.modern_sha256.as_deref().unwrap()
+    );
+    assert_eq!(date().unwrap(), Some(reviewed));
+
+    let current = workspace
+        .ingest_rgba(
+            1,
+            1,
+            &[35, 120, 210, 255],
+            "Legacy batch historical-dated / region1",
+        )
+        .unwrap();
+    assert_eq!(
+        workspace.legacy_original_batch_date(&current.id).unwrap(),
+        None
+    );
+
+    let archived_manifest = destination.join("legacy").join(&receipt.sources[0].archive);
+    let manifest_bytes = fs::read(&archived_manifest).unwrap();
+    let mut changed = batch_doc.clone();
+    changed["createdAtUtc"] = json!("2024-01-02T12:01:02.000Z");
+    put(&archived_manifest, changed);
+    assert!(date().is_err());
+    fs::write(&archived_manifest, manifest_bytes).unwrap();
+
+    let archived_original = destination.join("legacy").join(&original.archive);
+    fs::write(&archived_original, b"tampered synthetic image").unwrap();
+    assert!(date().is_err());
+    fs::write(&archived_original, &image).unwrap();
+
+    let receipt_path = destination.join("legacy/receipt.json");
+    let mut altered_receipt = serde_json::to_value(receipt).unwrap();
+    altered_receipt["sources"][0]["details"]["old_created_at_utc"] =
+        json!("2024-01-02T12:01:02.000Z");
+    put(&receipt_path, altered_receipt);
+    assert_eq!(date().unwrap(), None);
+
+    let mut undeclared = batch_doc;
+    undeclared["artifacts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    let older_manifest = root.join("batch-no-checksum.json");
+    put(&older_manifest, undeclared);
+    let older_destination = root.join("Older");
+    let older_receipt = import_new(
+        &[Input {
+            kind: InputKind::Batch,
+            path: older_manifest,
+        }],
+        &older_destination,
+    )
+    .unwrap();
+    let older_workspace = Workspace::open(&older_destination).unwrap();
+    let older_id = older_receipt.artifacts[0]
+        .modern_asset_id
+        .as_deref()
+        .unwrap();
+    assert_eq!(
+        older_workspace
+            .legacy_original_batch_date(older_id)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
 fn dynamic_original_export_uses_only_an_exact_archive_binding() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
