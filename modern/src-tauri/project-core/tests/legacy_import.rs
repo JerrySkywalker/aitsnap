@@ -206,6 +206,84 @@ fn dynamic_original_export_uses_only_an_exact_archive_binding() {
 }
 
 #[test]
+fn dynamic_original_export_refuses_colliding_valid_legacy_id_pairs() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let original = encode(ImageFormat::Png);
+    let source_digest = digest(&original);
+    fs::write(root.join("First.png"), &original).unwrap();
+    fs::write(root.join("Second.png"), &original).unwrap();
+
+    let preferences_file = root.join("settings.json");
+    let mut preferences = settings(6);
+    preferences["format"] = json!("PNG");
+    preferences["filenameTemplate"] = json!("History-{number}");
+    put(&preferences_file, preferences);
+
+    let first_batch = root.join("first.json");
+    let mut first = batch("run / split", "batch", "First.png", &source_digest);
+    first["artifacts"][0]["regionId"] = json!("tail");
+    put(&first_batch, first);
+
+    let second_batch = root.join("second.json");
+    let mut second = batch("run", "batch", "Second.png", &source_digest);
+    second["artifacts"][0]["regionId"] = json!("split / tail");
+    put(&second_batch, second);
+
+    let destination = root.join("Modern");
+    let receipt = import_new(
+        &[
+            Input {
+                kind: InputKind::Settings,
+                path: preferences_file,
+            },
+            Input {
+                kind: InputKind::Batch,
+                path: first_batch,
+            },
+            Input {
+                kind: InputKind::Batch,
+                path: second_batch,
+            },
+        ],
+        &destination,
+    )
+    .unwrap();
+    assert!(
+        inspect(&destination).is_ok(),
+        "both input ID pairs are valid"
+    );
+    let workspace = Workspace::open(&destination).unwrap();
+    let assets = workspace.list_assets().unwrap();
+    assert_eq!(assets.len(), 2);
+    assert!(
+        assets
+            .iter()
+            .all(|asset| asset.context == "Legacy batch run / split / tail")
+    );
+
+    let source = workspace.legacy_settings_sources().unwrap().remove(0);
+    let selected = &receipt.artifacts[0];
+    let id = selected.modern_asset_id.as_deref().unwrap();
+    let sha = selected.modern_sha256.as_deref().unwrap();
+    assert_ne!(receipt.artifacts[1].modern_asset_id.as_deref(), Some(id));
+    assert_eq!(receipt.artifacts[1].modern_sha256.as_deref(), Some(sha));
+    let selected_suggestion = || workspace.legacy_original_export_suggestion(&source, id, sha);
+    assert!(matches!(
+        selected_suggestion(),
+        Err(aitsnap_project_core::ProjectError::Integrity(_))
+    ));
+
+    let mut changed_receipt = serde_json::to_value(&receipt).unwrap();
+    changed_receipt["artifacts"][1]["modern_sha256"] = json!("0".repeat(64));
+    put(&destination.join("legacy/receipt.json"), changed_receipt);
+    assert!(matches!(
+        selected_suggestion(),
+        Err(aitsnap_project_core::ProjectError::Integrity(_))
+    ));
+}
+
+#[test]
 fn imports_both_capture_layouts_and_retains_source_bytes() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();

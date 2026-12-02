@@ -126,13 +126,12 @@ fn imported_basename(
     let record = verify_migrated_original(archive, artifact, workspace, id, digest)?;
     let region = artifact.region_id.as_deref().ok_or_else(invalid)?;
     let expected_context = format!("Legacy batch {} / {region}", artifact.batch_id);
-    // The import keeps a display label, so equal pixels cannot disambiguate aliases.
+    // The manifest walk verified these identities. A peer Modern digest cannot disambiguate this label.
     let ambiguous_context = receipt
         .artifacts
         .iter()
         .filter(|candidate| {
             candidate.kind == "ORIGINAL"
-                && candidate.modern_sha256.as_deref() == Some(digest)
                 && candidate
                     .region_id
                     .as_deref()
