@@ -21,6 +21,7 @@ type ContextField = {name: string; state: keyof typeof describeContextField};
 type Review = {
   archived: {
     source: Source;
+    activeProfileIndex: number;
     startInTray: boolean | null;
     previewFps: number | null;
     captureContext: {text: string | null; fields: ContextField[]};
@@ -38,7 +39,7 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
   disabled: boolean;
   beginContextReview: () => (text: string) => boolean;
   onPreferencesApplied: (revision: string, startup: boolean | undefined) => Promise<void>;
-  onProfileSaved: () => void;
+  onProfileSaved: (cueId?: string) => void;
 }) {
   const [sources, setSources] = useState<Source[] | null>(null);
   const [selected, setSelected] = useState('');
@@ -78,7 +79,9 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
     setProfileIndex('');
     setStartup(false);
     setPreviewRate(false);
-    setReview(await invoke<Review>('preview_legacy_settings', {source}));
+    const next = await invoke<Review>('preview_legacy_settings', {source});
+    setReview(next);
+    setProfileIndex(String(next.archived.activeProfileIndex));
   });
 
   const apply = () => void run(async () => {
@@ -146,8 +149,11 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
       setNotice('已取消迁移。');
       return;
     }
-    onProfileSaved();
-    setNotice('已保存新配置「' + saved.name + '」。可在多区域采集内选择载入。');
+    const wasActive = profile.index === review.archived.activeProfileIndex;
+    onProfileSaved(wasActive ? saved.id : undefined);
+    setNotice(wasActive
+      ? '已选中旧版活动配置的新版本「' + saved.name + '」。请在多区域采集中手动载入。'
+      : '已保存新配置「' + saved.name + '」。可在多区域采集内选择载入。');
   });
 
   return <details className="legacy-settings">
@@ -196,7 +202,9 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
       </fieldset>
       <label>旧采集配置<select value={profileIndex} disabled={busy} onChange={event => setProfileIndex(event.target.value)}>
         <option value="">选择一个配置</option>
-        {review.archived.profiles.map(item => <option key={item.index} value={item.index}>{item.name}</option>)}
+        {review.archived.profiles.map(item => <option key={item.index} value={item.index}>
+          {item.name}{item.index === review.archived.activeProfileIndex ? ' · 旧版活动配置' : ''}
+        </option>)}
       </select></label>
       {profile && <>
         {issue ? <p role="status">{issue}</p> : <p>归档的显示器标识与物理边界和当前布局一致。</p>}

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRect } from './LiveCapturePreview';
 import type { CaptureOutput, ControlSelection } from './CaptureControls';
+import { manualProfileLoad, resolveProfileLoad, type ProfileLoadIntent } from './captureProfileLoad';
 
 type Region = { name:string; enabled:boolean; rect:CaptureRect };
 type Revision = { id:string; name:string; savedAtUnixMs:number };
@@ -14,7 +15,7 @@ const historyLabels = {captured:'已处理',failed:'捕获失败',interrupted:'�
 const routeLabels = {save:'保存',copy:'复制',save_and_copy:'保存和复制'};
 const errorText = (error:unknown) => typeof error === 'string'?error:'采集批次操作失败。';
 
-export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved, importedProfileCount}: {
+export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved, importedProfileCount, legacyProfileCue}: {
   rect:CaptureRect;
   selectionEpoch:number;
   layoutEpoch:number;
@@ -23,6 +24,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
   controlSelection:ControlSelection|null;
   onAssetsSaved:()=>Promise<void>;
   importedProfileCount:number;
+  legacyProfileCue:{id:string}|null;
 }) {
   const [regions,setRegions]=useState<Region[]>([]);
   const [confirmedLayout,setConfirmedLayout]=useState<number|null>(null);
@@ -37,10 +39,17 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
   const [working,setWorking]=useState(false);
   const details=useRef<HTMLDetailsElement>(null);
   const selectedByControls=useRef<ControlSelection|null>(null);
+  const currentLayoutEpoch=useRef(layoutEpoch);
   const calibrated=confirmedLayout===layoutEpoch && layoutEpoch>0;
   const busy=disabled||working;
   const copies=route!=='save';
   const selectionReady=selectionEpoch===layoutEpoch&&layoutEpoch>0&&rect.width>0&&rect.height>0;
+
+  useLayoutEffect(()=>{currentLayoutEpoch.current=layoutEpoch;},[layoutEpoch]);
+
+  useEffect(()=>{
+    if(legacyProfileCue)setProfileId(legacyProfileCue.id);
+  },[legacyProfileCue]);
 
   useEffect(()=>{
     let live=true;
@@ -84,7 +93,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     setNotice('已保存采集配置。');
   });
 
-  const loadProfile=useCallback(async(id:string,output:CaptureOutput|null=null)=>{
+  const loadProfile=useCallback(async(id:string,intent:ProfileLoadIntent)=>{
     let row=revisions.find(item=>item.id===id);
     if(!row){
       const rows=await invoke<Revision[]>('capture_profiles');
@@ -93,17 +102,19 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     }
     if(!row)throw '所选采集配置不可用。';
     const next=await invoke<OpenProfile>('open_capture_profile',{id:row.id,layoutEpoch});
+    const placement=resolveProfileLoad(intent,layoutEpoch,currentLayoutEpoch.current,next.matchesCurrentLayout);
+    if(!placement)throw '当前布局与旧版活动配置的校准不同。请重新核对归档和显示布局。';
     setRegions(next.profile.regions);
     setProfileName(row.name);
     setProfileId(row.id);
-    setConfirmedLayout(next.matchesCurrentLayout?layoutEpoch:null);
-    if(output)setRoute(output);
+    setConfirmedLayout(placement.confirmedLayout);
+    if(placement.output)setRoute(placement.output);
     setCopyIndex(null);
     setResult(null);
     setNotice(next.matchesCurrentLayout?'已载入采集配置。':'显示布局已变化。请核对每个区域的物理坐标，再确认使用当前布局。');
   },[layoutEpoch,revisions]);
 
-  const open=()=>void run(()=>loadProfile(profileId));
+  const open=()=>void run(()=>loadProfile(profileId,manualProfileLoad(profileId,legacyProfileCue?.id)));
 
   useEffect(()=>{
     if(!controlSelection||selectedByControls.current===controlSelection||busy)return;
@@ -111,7 +122,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     selectedByControls.current=controlSelection;
     if(details.current)details.current.open=true;
     const {profileId,route}=controlSelection;
-    if(profileId)void run(()=>loadProfile(profileId,route));
+    if(profileId)void run(()=>loadProfile(profileId,{kind:'control',output:route}));
   },[controlSelection,busy,layoutEpoch,loadProfile,run]);
 
   const refreshHistory = async () => {

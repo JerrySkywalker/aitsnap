@@ -32,6 +32,10 @@ The capture context review shows the state of testId, device, station, operator 
 
 A saved imported profile uses a legacy-prefixed identity and records the source archive, complete SHA-256, schema and profile index. Missing or modified provenance makes that record invalid. Saving the same reviewed record against the same calibration returns the existing Modern revision. Capture uses a separate configuration load and the usual authorization. Startup and preview rate retain their individual source identities in the saved preferences revision. To undo the last preferences migration, choose **核对上次设置迁移**, inspect which values and origins will be restored, and confirm **撤回上次迁移** in the native dialog. An intervening edit to a migrated field disables rollback. Other preferences are preserved. The native dialog includes the current and restored archive identities, even when the setting value is the same. Modern verifies the reviewed revision and its exact stored content again at commit. Windows holds the originally reviewed read handle throughout native confirmation and publication. That handle denies writes and deletion. If another settings revision becomes the latest during confirmation, rollback stops. Rollback preserves separately saved capture profiles.
 
+The settings preview marks the exact profile previously selected in Qt. Saving that profile through the existing native confirmation selects its immutable revision in the multi-region pane. Choose **载入采集配置** there to replace the current draft. The workspace and current display calibration are rechecked during the manual load. Manual load preserves the current Modern output route and keeps the old clipboard selection in the archive. The cue lasts only in the current workbench.
+
+Qt used separate save, copy and save-and-copy actions with primary and alternate global shortcuts. Modern has two independently configured slots for opening the workbench or preparing a saved profile. Old shortcuts, enabled flags and actions remain archived for review.
+
 Ordinary Modern profile IDs remain 64 hexadecimal digits. The legacy-prefixed identity is the first supported format for actively migrated capture profiles. Earlier internal import fixtures with bare IDs had no shipped upgrade path.
 
 The importer stages a new workspace on the selected local volume. Existing destinations stay intact. Validation failure rolls back the files and directories created by the importer. If final publication is blocked or recovery encounters a foreign entry, the importer preserves the pending stage for inspection. The prior source documents and images remain unchanged. One request accepts up to 64 documents and 512 MiB of archived input; the Modern image limits remain in effect.
@@ -49,5 +53,9 @@ The importer stages a new workspace on the selected local volume. Existing desti
 「截图上下文草稿」分别核对 testId、device、station、operator 和 sequence，显示缺失、为空或无法转换的字段。经单独原生确认后，核对过的具名 JSON 可填入工作台现有的可编辑截图上下文字段。如果确认期间修改了当前草稿，其内容会保留。旧 sequence 仅作为元数据，组合过长或含不支持的值时整组留在归档。使用草稿仍需另行发起手动截图或多区域采集。
 
 若需恢复上次迁移前的启动显示或预览速度，先点「核对上次设置迁移」，查看值和来源，再通过原生确认撤回。相关字段已改动时需保留现有设置。撤回只写入一次新设置修订，其他偏好和独立保存的采集配置仍可正常使用。
+
+设置预览会标明旧版活动配置。经原生确认保存后，多区域采集会选中该不可变版本。点击「载入采集配置」并通过当前显示校准核对后，才更新草稿。继续使用当前 Modern 输出方式，旧版剪贴板目标、场景选择和启动默认配置保存在归档。
+
+Qt 的保存、复制及保存并复制热键可直接触发采集，各有主键和备用键。Modern 的两个热键槽分别按用户设置打开工作台或准备某个采集配置；旧热键、启用标志和动作保存在归档。
 
 撤回确认会显示当前与恢复后的归档文件名、版本和完整 SHA-256，包括设置值相同的情况。确认后会再次核对磁盘修订的原始内容。Windows 从审阅起至新修订落盘始终持有原文件的只读句柄，禁止写入和删除。若确认期间出现了更新的设置修订，本次撤回不会写入。普通配置继续使用原有 64 位十六进制身份，已迁移配置使用 legacy- 前缀。

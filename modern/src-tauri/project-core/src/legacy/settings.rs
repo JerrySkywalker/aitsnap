@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 #[serde(rename_all = "camelCase")]
 pub struct LegacySettingsPreview {
     pub source: LegacySettingsSource,
+    pub active_profile_index: usize,
     pub start_in_tray: Option<bool>,
     pub preview_fps: Option<u8>,
     pub capture_context: LegacyCaptureContextPreview,
@@ -241,7 +242,7 @@ fn project(
     }) {
         archived_only.push("profiles.regions.displayNumber".into());
     }
-    for field in ["activeProfile", "scenes", "selectedSceneIds"] {
+    for field in ["scenes", "selectedSceneIds"] {
         if document.get(field).is_some() {
             archived_only.push(field.to_owned());
         }
@@ -250,6 +251,7 @@ fn project(
     archived_only.dedup();
     Ok(LegacySettingsPreview {
         source,
+        active_profile_index: settings.active_profile,
         start_in_tray,
         preview_fps,
         capture_context,
@@ -600,13 +602,38 @@ mod tests {
     }
 
     #[test]
+    fn legacy_active_profile_index_keeps_the_reviewed_second_profile() {
+        let mut input = fixture(6);
+        let mut second = input["profiles"][0].clone();
+        second["id"] = json!("legacy-profile-2");
+        second["name"] = json!("Chosen old profile");
+        second["regions"][0]["name"] = json!("Chosen old region");
+        input["profiles"].as_array_mut().unwrap().push(second);
+        input["activeProfile"] = json!(1);
+
+        let preview = projected(input, 6);
+        assert_eq!(preview.active_profile_index, 1);
+        assert_eq!(preview.profiles[0].name, "Calibrated");
+        let chosen = &preview.profiles[preview.active_profile_index];
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.name, "Chosen old profile");
+        let calibrated = chosen.calibrated_profile(displays()).unwrap();
+        assert_eq!(calibrated.regions[0].name, "Chosen old region");
+        assert!(!calibrated.regions[0].enabled);
+        assert_eq!(
+            serde_json::to_value(&preview).unwrap()["activeProfileIndex"],
+            1
+        );
+    }
+
+    #[test]
     fn all_schemas_project_only_explicit_safe_values() {
         for version in 1..=6 {
             let preview = projected(fixture(version), version);
             assert_eq!(preview.start_in_tray, Some(true));
             assert_eq!(preview.preview_fps, Some(5));
+            assert_eq!(preview.active_profile_index, 0);
             for field in [
-                "activeProfile",
                 "livePreview.enabled",
                 "livePreview.followScreen",
                 "outputDirectory",
