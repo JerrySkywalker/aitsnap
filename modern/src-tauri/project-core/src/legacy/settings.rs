@@ -25,6 +25,7 @@ pub struct LegacySettingsPreview {
     pub preview_fps: Option<u8>,
     pub capture_context: LegacyCaptureContextPreview,
     pub word_report_layout: Option<ReportLayout>,
+    pub word_report_automatic_name: bool,
     pub original_export: Option<LegacyOriginalExportPreview>,
     pub profiles: Vec<LegacyProfilePreview>,
     pub archived_only: Vec<String>,
@@ -208,6 +209,10 @@ fn project(
         Some("table") => Some(ReportLayout::Table),
         _ => None,
     };
+    let word_report_automatic_name = report
+        .and_then(|value| value.get("targetMode"))
+        .and_then(Value::as_str)
+        == Some("automatic");
     let original_export = project_original_export(&document);
     let mut archived_only: Vec<_> = settings
         .preferences
@@ -292,6 +297,7 @@ fn project(
         preview_fps,
         capture_context,
         word_report_layout,
+        word_report_automatic_name,
         original_export,
         profiles,
         archived_only,
@@ -694,6 +700,32 @@ mod tests {
                     .iter()
                     .any(|field| field == "filenameTemplate")
             );
+        }
+    }
+
+    #[test]
+    fn only_explicit_automatic_mode_offers_a_word_report_name() {
+        for version in 1..=6 {
+            let base = fixture(version);
+            for (target, supported) in [
+                (json!("automatic"), true),
+                (json!("specified"), false),
+                (json!("AUTO"), false),
+                (json!(3), false),
+                (Value::Null, false),
+            ] {
+                let mut input = base.clone();
+                input["wordReport"] = json!({
+                    "targetMode": target,
+                    "documentPath": "C:/ignored/legacy.docx",
+                });
+                let encoded = serde_json::to_value(projected(input, version)).unwrap();
+                assert_eq!(encoded["wordReportAutomaticName"], supported);
+                assert!(!encoded.to_string().contains("C:/ignored/"));
+            }
+            let mut absent = base;
+            absent.as_object_mut().unwrap().remove("wordReport");
+            assert!(!projected(absent, version).word_report_automatic_name);
         }
     }
 

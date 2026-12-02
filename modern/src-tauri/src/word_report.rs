@@ -9,6 +9,7 @@ use crate::{
 };
 use aitsnap_project_core::{
     ProjectError,
+    legacy::LegacySettingsSource,
     word::{
         PreparedImage, PreparedReport, ReportInput, ReportJob, ReportLayout, ReportMode,
         ReportPublicationOutcome, ReportQueue, ReportScratch, ReportState, ReportStatus,
@@ -23,6 +24,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Manager, WebviewWindow};
+use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 const WORD_PREFLIGHT: Duration = Duration::from_secs(20);
 const WORD_SAVE: Duration = Duration::from_secs(90);
@@ -221,6 +223,31 @@ fn daily_date(name: &str) -> Option<&str> {
     name.strip_prefix("AITSnap-")?.strip_suffix(".docx")
 }
 
+fn legacy_report_name(time: SYSTEMTIME) -> String {
+    format!(
+        "AITSnap-{:04}{:02}{:02}-{:02}{:02}{:02}{:03}.docx",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds,
+    )
+}
+
+fn verify_legacy_automatic_name(app: &AppHandle, source: &LegacySettingsSource) -> UiResult<()> {
+    let reviewed = app
+        .state::<Project>()
+        .workspace
+        .preview_legacy_settings(source)
+        .map_err(|error| error.to_string())?;
+    if !reviewed.word_report_automatic_name {
+        return Err("归档没有明确的旧版自动报告模式。请重新预览。".into());
+    }
+    Ok(())
+}
+
 fn choose(window: &WebviewWindow, title: &str, mode: ReportMode, default: &str) -> Option<PathBuf> {
     let dialog = FileDialog::new()
         .set_parent(window)
@@ -342,11 +369,24 @@ pub async fn report_enqueue(
     heading: String,
     items: Vec<ReportInput>,
     daily_name: Option<String>,
+    legacy_automatic_source: Option<LegacySettingsSource>,
 ) -> UiResult<Option<ReportRow>> {
     background(move || {
         if items.is_empty() || items.len() > 16 {
             return Err("请选择 1 至 16 项报告图像。".into());
         }
+        let legacy_name = if let Some(source) = &legacy_automatic_source {
+            if window.label() != "main" || mode != ReportMode::Create || daily_name.is_some() {
+                return Err("旧版文件名建议仅适用于工作台创建单独的 DOCX。".into());
+            }
+            verify_legacy_automatic_name(&app, source)?;
+            let mut local = SYSTEMTIME::default();
+            // GetLocalTime writes a calendar value in the machine’s current local time zone.
+            unsafe { GetLocalTime(&mut local) };
+            Some(legacy_report_name(local))
+        } else {
+            None
+        };
         let queue = queue(&app)?;
         let date = daily_name
             .as_deref()
@@ -363,10 +403,14 @@ pub async fn report_enqueue(
         let name = suggested
             .as_deref()
             .or(daily_name.as_deref())
+            .or(legacy_name.as_deref())
             .unwrap_or("AITSnap.docx");
         let Some(path) = choose(&window, "选择本机 Word 报告", mode, name) else {
             return Ok(None);
         };
+        if let Some(source) = &legacy_automatic_source {
+            verify_legacy_automatic_name(&app, source)?;
+        }
         let job = match date {
             Some(day) => queue.enqueue_daily_items(&items, &path, mode, layout, &heading, day),
             None => queue.enqueue_items(&items, path, mode, layout, &heading),
@@ -512,6 +556,23 @@ mod tests {
         ] {
             assert_eq!(daily_date(name), None);
         }
+    }
+
+    #[test]
+    fn legacy_report_name_is_a_basename_with_local_millisecond_precision() {
+        let local = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 1,
+            wDay: 2,
+            wHour: 3,
+            wMinute: 4,
+            wSecond: 5,
+            wMilliseconds: 6,
+            ..Default::default()
+        };
+        let name = legacy_report_name(local);
+        assert_eq!(name, "AITSnap-20260102-030405006.docx");
+        assert_eq!(Path::new(&name).file_name(), Some(OsStr::new(&name)));
     }
 
     #[test]

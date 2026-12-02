@@ -10,6 +10,8 @@
 
 追加先锁定原文件、核对磁盘身份，并让 Word 修改工作副本。已验证的工作副本从同一目录提交，原文档更名为 `.aitsnap-original-<job-id>.docx` 留作恢复。报告记录显示该文件名。若提交冲突，应用不会覆盖新出现的文档；恢复副本仍保留，需检查目录中的实际文件。具有额外链接、受保护、加密，或继承权限会变化的文件会拒绝追加。
 
+预览含明确自动报告模式的旧设置后，可将文件名建议带到报告草稿。创建单独文档时，选择“按旧版文件名建议选择新 DOCX”。应用按本机当前时间建议旧版格式的名称，保存位置由您在系统对话框中选择。报告排队后，执行时仍需重新选择同一目标并确认。
+
 ## Use
 
 1. Add captured originals and rendered scene snapshots in the reporting pane. Adjust order, captions and heading, then choose a single column or a two-column table. Pictures are embedded. The daily option suggests a name using the local date and remembers the first confirmed destination for that date. Both queueing and execution compare the recorded predecessor SHA-256 to the latest committed daily document. A previously restored or edited copy fails this check. Queued reports can be cancelled. Committed, cancelled, restored and confirmed no-write records can be archived.
@@ -19,6 +21,8 @@
 5. If a different file wins the destination name during creation, a definite Windows no-replace collision records a terminal no-write result. If the process ends before recording it, select the same path for read-only verification of a saved result. The presence of the original candidate can coexist with an earlier publication. Ambiguous cases stay uncertain and retain the candidate and the competing file for review. A historical report without original identity or a verifiable saved result stays uncertain for manual review.
 
 An append gives Word a private working copy. The host checks the selected file’s identity and keeps its open handle exclusive. It preserves the full original under `.aitsnap-original-<job-id>.docx` before publishing the verified result without overwriting another arrival. Interrupted publication can leave this recoverable original next to the target. Files with incompatible access, restrictive attributes or multiple links are rejected. The append sequence uses two individually checked renames and may leave the target name briefly vacant.
+
+After previewing archived settings with explicit automatic report mode, bring the filename suggestion into the draft. For a standalone report, choose the legacy filename suggestion action. It suggests a name in the legacy format using the current local time on the computer. Choose the location in the native dialog, then select that same target again and confirm when running the queued report.
 
 ## Worker and local data
 

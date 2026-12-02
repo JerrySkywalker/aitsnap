@@ -34,6 +34,7 @@ type Review = {
     previewFps: number | null;
     captureContext: {text: string | null; fields: ContextField[]};
     wordReportLayout: ReportLayout | null;
+    wordReportAutomaticName: boolean;
     originalExport: {format: ExportFormat; suggestedName: string; nameIssue: keyof typeof exportNameIssue | null} | null;
     profiles: Profile[];
     archivedOnly: string[];
@@ -47,7 +48,7 @@ const describeStartup = (enabled: boolean) => enabled ? '进入通知区域' : '
 
 export function LegacySettingsMigration({
   disabled, beginContextReview, beginReportLayoutReview, onPreferencesApplied, onProfileSaved,
-  canExportOriginal, onExportOriginal,
+  canExportOriginal, onExportOriginal, onSuggestWordName,
 }: {
   disabled: boolean;
   beginContextReview: () => (text: string) => boolean;
@@ -56,6 +57,7 @@ export function LegacySettingsMigration({
   onProfileSaved: (cueId?: string) => void;
   canExportOriginal: boolean;
   onExportOriginal: (source: Source, format: ExportFormat) => void;
+  onSuggestWordName: (source: Source) => void;
 }) {
   const [sources, setSources] = useState<Source[] | null>(null);
   const [selected, setSelected] = useState('');
@@ -71,9 +73,9 @@ export function LegacySettingsMigration({
   const profile = review?.archived.profiles.find(item => String(item.index) === profileIndex);
   const issue = profile && review?.profileIssues[profile.index];
   const reviewedSource = review?.archived.source;
-  const exportNaming = source && reviewedSource && source.archive === reviewedSource.archive &&
-    source.sha256 === reviewedSource.sha256 && source.schemaVersion === reviewedSource.schemaVersion
-    ? review?.archived.originalExport : null;
+  const exactReview = source && reviewedSource && source.archive === reviewedSource.archive &&
+    source.sha256 === reviewedSource.sha256 && source.schemaVersion === reviewedSource.schemaVersion;
+  const exportNaming = exactReview ? review?.archived.originalExport : null;
 
   const run = async (action: () => Promise<void>) => {
     setWorking(true);
@@ -242,6 +244,11 @@ export function LegacySettingsMigration({
         <legend>Word 报告排版草稿</legend>
         <p>{reportLayoutLabels[review.archived.wordReportLayout]}</p>
         <button type="button" onClick={fillReportLayout}>填入报告排版草稿</button>
+      </fieldset>}
+      {exactReview && reviewedSource && review.archived.wordReportAutomaticName && <fieldset disabled={busy}>
+        <legend>Word 报告文件名建议</legend>
+        <p>按本机当前时间建议旧版格式的文件名。保存位置由您在系统对话框中选择。</p>
+        <button type="button" onClick={() => onSuggestWordName(reviewedSource)}>将文件名建议带到报告草稿</button>
       </fieldset>}
       {exportNaming && reviewedSource && <fieldset disabled={busy || !canExportOriginal}>
         <legend>原图副本的归档导出建议</legend>

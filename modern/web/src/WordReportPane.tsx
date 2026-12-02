@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { reportLayoutLabels, type ReportLayout } from './reportLayoutDraft';
+import type { LegacySettingsSource } from './LegacySettingsMigration';
 
 type Asset = {id:string; context:string};
 type Scene = {width:number; height:number; layers:{assetId:string; x:number; y:number; width:number; height:number}[]};
@@ -24,12 +25,14 @@ function dailyName() {
   return 'AITSnap-'+today.getFullYear()+'-'+two(today.getMonth()+1)+'-'+two(today.getDate())+'.docx';
 }
 
-export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDraft}: {
+export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDraft, legacyWordName, onLegacyWordNameUsed}: {
   asset?: Asset;
   scene: Scene;
   layout: ReportLayout;
   onLayoutChange: (layout: ReportLayout) => void;
   onQueueDraft: () => void;
+  legacyWordName: LegacySettingsSource | null;
+  onLegacyWordNameUsed: (source: LegacySettingsSource) => void;
 }) {
   const [items,setItems]=useState<Picked[]>([]);
   const [reports,setReports]=useState<Report[]>([]);
@@ -69,12 +72,13 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
     [moved[index],moved[target]]=[moved[target],moved[index]];
     setItems(moved);
   };
-  const enqueue=()=>void run(async()=>{
+  const enqueue=(legacyAutomaticSource: LegacySettingsSource | null)=>void run(async()=>{
     onQueueDraft();
     const result=await invoke<Report|null>('report_enqueue',{
-      mode,layout,heading,items:items.map(item=>item.source),dailyName:daily?dailyName():null,
+      mode,layout,heading,items:items.map(item=>item.source),dailyName:daily?dailyName():null,legacyAutomaticSource,
     });
     if(result){
+      if(legacyAutomaticSource)onLegacyWordNameUsed(legacyAutomaticSource);
       setItems([]);
       await refresh();
       setStatus('报告已排队，请重新选择同一目标执行。');
@@ -134,7 +138,11 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
       <label><input type="checkbox" checked={daily} disabled={busy} onChange={event=>setDaily(event.target.checked)}/> 使用每日报告目标</label>
     </div>
     <div className="actions">
-      <button type="button" className="primary" disabled={busy||!items.length} onClick={enqueue}>选择 DOCX 并排队</button>
+      <button type="button" className="primary" disabled={busy||!items.length} onClick={()=>enqueue(null)}>选择 DOCX 并排队</button>
+      {legacyWordName && mode==='create' && !daily &&
+        <button type="button" disabled={busy||!items.length} onClick={()=>enqueue(legacyWordName)}>
+          按旧版文件名建议选择新 DOCX
+        </button>}
       <button type="button" disabled={busy} onClick={()=>void run(refresh)}>刷新报告队列</button>
       <label><input type="checkbox" disabled={busy} checked={includeArchived}
         onChange={event=>setIncludeArchived(event.target.checked)}/> 显示已归档记录</label>

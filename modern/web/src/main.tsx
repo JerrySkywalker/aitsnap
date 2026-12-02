@@ -122,6 +122,7 @@ function App() {
   };
   const [reportLayoutDraft]=useState(createReportLayoutDraft);
   const [reportLayout,setReportLayout]=useState<ReportLayout>(defaultReportLayout);
+  const [legacyWordName,setLegacyWordName]=useState<LegacySettingsSource|null>(null);
   const [assets,setAssets]=useState<Asset[]>([]);
   const [selected,setSelected]=useState('');
   const [originalExportFormat,setOriginalExportFormat]=useState<OriginalExportFormat>('png');
@@ -306,6 +307,7 @@ function App() {
         <LegacySettingsMigration disabled={busy} beginContextReview={beginContextReview}
           canExportOriginal={!!asset} onExportOriginal={(source, format) => saveOriginalCopy(format, source)}
           beginReportLayoutReview={expected=>reportLayoutDraft.beginReview(expected,setReportLayout)}
+          onSuggestWordName={source=>{setLegacyWordName(source);setStatus("已将文件名建议带到 Word 报告草稿。");}}
           onPreferencesApplied={async (revision, startup)=>{
           if (startup !== undefined) setLegacyStartup({revision, value:startup});
           await refresh(false);
@@ -456,7 +458,8 @@ function App() {
           </>}
         </div>
       </section>
-      <WordReportPane asset={asset} scene={scene} layout={reportLayout}
+      <WordReportPane asset={asset} scene={scene} layout={reportLayout} legacyWordName={legacyWordName}
+        onLegacyWordNameUsed={source=>setLegacyWordName(current=>current===source?null:current)}
         onLayoutChange={value=>reportLayoutDraft.replace(value,setReportLayout)} onQueueDraft={reportLayoutDraft.invalidate}/>
     </main>
     <footer role="status">{status}</footer>
