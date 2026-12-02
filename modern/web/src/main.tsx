@@ -8,6 +8,7 @@ import { WorkbenchTitlebar } from './WorkbenchTitlebar';
 import { settleScenePublication, type SceneOutputEpoch, type ScenePublication } from './sceneOutputPublication';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
 import { CaptureBatchPane } from './CaptureBatchPane';
+import { createProfileLoadOrder } from './captureProfileLoad';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
 import { LegacySettingsMigration } from './LegacySettingsMigration';
 import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
@@ -151,6 +152,7 @@ function App() {
   const [controlSelection,setControlSelection]=useState<ControlSelection|null>(null);
   const [importedProfileCount,setImportedProfileCount]=useState(0);
   const [legacyProfileCue,setLegacyProfileCue]=useState<{id:string}|null>(null);
+  const [profileLoadOrder]=useState(createProfileLoadOrder);
   const [legacyStartup,setLegacyStartup]=useState<{revision:string; value:boolean}|null>(null);
   const [outputSession, setOutputSession] = useState<SceneOutputEpoch | null>(null);
   const activeOutput = useRef<ScenePublication<Scene> | null>(null);
@@ -294,14 +296,19 @@ function App() {
           if (startup !== undefined) setLegacyStartup({revision, value:startup});
           await refresh(false);
         }} onProfileSaved={cueId=>{
+          if (cueId) {
+            // The cue takes precedence before React delivers it to the batch pane.
+            profileLoadOrder.supersede();
+            setLegacyProfileCue({id:cueId});
+          }
           setImportedProfileCount(value=>value+1);
-          if (cueId) setLegacyProfileCue({id:cueId});
         }}/>
         <LiveCapturePreview rect={region} epoch={regionEpoch} preferredFps={options.preferredPreviewFps}
           disabled={busy||!options.displays.length||regionEpoch!==options.layoutEpoch}/>
         <CaptureBatchPane rect={region} selectionEpoch={regionEpoch} layoutEpoch={options.layoutEpoch}
           context={context} disabled={busy} controlSelection={controlSelection}
-          importedProfileCount={importedProfileCount} legacyProfileCue={legacyProfileCue} onAssetsSaved={()=>refresh(false)}/>
+          importedProfileCount={importedProfileCount} legacyProfileCue={legacyProfileCue}
+          profileLoadOrder={profileLoadOrder} onAssetsSaved={()=>refresh(false)}/>
         <h2>原图</h2>
         <button type="button" disabled={busy || !asset} onClick={() => void run(async () => {
           if (!asset) return;

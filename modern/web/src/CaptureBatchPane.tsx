@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRect } from './LiveCapturePreview';
 import type { CaptureOutput, ControlSelection } from './CaptureControls';
-import { manualProfileLoad, resolveProfileLoad, type ProfileLoadIntent } from './captureProfileLoad';
+import { manualProfileLoad, resolveProfileLoad, type ProfileLoadIntent, type ProfileLoadOrder } from './captureProfileLoad';
 
 type Region = { name:string; enabled:boolean; rect:CaptureRect };
 type Revision = { id:string; name:string; savedAtUnixMs:number };
@@ -15,7 +15,10 @@ const historyLabels = {captured:'已处理',failed:'捕获失败',interrupted:'�
 const routeLabels = {save:'保存',copy:'复制',save_and_copy:'保存和复制'};
 const errorText = (error:unknown) => typeof error === 'string'?error:'采集批次操作失败。';
 
-export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved, importedProfileCount, legacyProfileCue}: {
+export function CaptureBatchPane({
+  rect, selectionEpoch, layoutEpoch, context, disabled, controlSelection, onAssetsSaved,
+  importedProfileCount, legacyProfileCue, profileLoadOrder,
+}: {
   rect:CaptureRect;
   selectionEpoch:number;
   layoutEpoch:number;
@@ -25,6 +28,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
   onAssetsSaved:()=>Promise<void>;
   importedProfileCount:number;
   legacyProfileCue:{id:string}|null;
+  profileLoadOrder:ProfileLoadOrder;
 }) {
   const [regions,setRegions]=useState<Region[]>([]);
   const [confirmedLayout,setConfirmedLayout]=useState<number|null>(null);
@@ -47,7 +51,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
 
   useLayoutEffect(()=>{currentLayoutEpoch.current=layoutEpoch;},[layoutEpoch]);
 
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     if(legacyProfileCue)setProfileId(legacyProfileCue.id);
   },[legacyProfileCue]);
 
@@ -93,15 +97,20 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     setNotice('已保存采集配置。');
   });
 
-  const loadProfile=useCallback(async(id:string,intent:ProfileLoadIntent)=>{
+  const loadProfile=useCallback((id:string,intent:ProfileLoadIntent)=>profileLoadOrder.load(async isCurrent=>{
     let row=revisions.find(item=>item.id===id);
     if(!row){
       const rows=await invoke<Revision[]>('capture_profiles');
+      if(!isCurrent())return null;
       setRevisions(rows);
       row=rows.find(item=>item.id===id);
     }
     if(!row)throw '所选采集配置不可用。';
     const next=await invoke<OpenProfile>('open_capture_profile',{id:row.id,layoutEpoch});
+    return {row,next};
+  },opened=>{
+    if(!opened)return;
+    const {row,next}=opened;
     const placement=resolveProfileLoad(intent,layoutEpoch,currentLayoutEpoch.current,next.matchesCurrentLayout);
     if(!placement)throw '当前布局与旧版活动配置的校准不同。请重新核对归档和显示布局。';
     setRegions(next.profile.regions);
@@ -112,7 +121,7 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
     setCopyIndex(null);
     setResult(null);
     setNotice(next.matchesCurrentLayout?'已载入采集配置。':'显示布局已变化。请核对每个区域的物理坐标，再确认使用当前布局。');
-  },[layoutEpoch,revisions]);
+  }),[layoutEpoch,profileLoadOrder,revisions]);
 
   const open=()=>void run(()=>loadProfile(profileId,manualProfileLoad(profileId,legacyProfileCue?.id)));
 
@@ -186,7 +195,10 @@ export function CaptureBatchPane({rect, selectionEpoch, layoutEpoch, context, di
       onChange={event=>setProfileName(event.target.value)}/></label>
     <button type="button" disabled={busy||!calibrated||!regions.length||!profileName.trim()} onClick={save}>保存采集配置</button>
     {revisions.length>0&&<>
-      <label>已保存采集配置<select disabled={busy} value={profileId} onChange={event=>setProfileId(event.target.value)}>
+      <label>已保存采集配置<select disabled={busy} value={profileId} onChange={event=>{
+        profileLoadOrder.supersede();
+        setProfileId(event.target.value);
+      }}>
         <option value="">选择配置版本</option>
         {revisions.map(item=><option key={item.id} value={item.id}>{item.name} · {new Date(item.savedAtUnixMs).toLocaleString()}</option>)}
       </select></label>

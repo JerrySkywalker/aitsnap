@@ -25,3 +25,29 @@ export function resolveProfileLoad(
     output: intent.kind === 'control' ? intent.output : null,
   };
 }
+
+export function createProfileLoadOrder() {
+  let latest = Symbol();
+
+  return {
+    supersede() {
+      latest = Symbol();
+    },
+    async load<T>(
+      prepare: (isCurrent: () => boolean) => Promise<T>,
+      commit: (value: T) => void,
+    ): Promise<void> {
+      const ticket = Symbol();
+      latest = ticket;
+      const isCurrent = () => latest === ticket;
+      try {
+        const value = await prepare(isCurrent);
+        if (isCurrent()) commit(value);
+      } catch (error) {
+        if (isCurrent()) throw error;
+      }
+    },
+  };
+}
+
+export type ProfileLoadOrder = ReturnType<typeof createProfileLoadOrder>;
