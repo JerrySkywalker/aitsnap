@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createReportLayoutDraft } from '../src/reportLayoutDraft.ts';
 
@@ -46,4 +47,25 @@ test('another review or a separate queue submission supersedes open consent', ()
   assert.equal(old.accept('table'), false);
   layout.invalidate();
   assert.equal(newer.accept('table'), false);
+});
+
+test('legacy Word layout consent is registered and exposed only to the local workbench', () => {
+  const tauri = new URL('../../src-tauri/', import.meta.url);
+  const read = path => readFileSync(new URL(path, tauri), 'utf8');
+  const command = 'review_legacy_report_layout';
+  const allowlist = read('permissions/app.toml');
+  assert.match(allowlist, /^identifier = "snap-local-commands"\r?$/m);
+  const allowedCommands = allowlist.match(/commands\.allow = \[([^\]]*)\]/)?.[1];
+  assert.ok(allowedCommands?.includes(JSON.stringify(command)));
+  assert.match(read('src/main.rs'), /\blegacy_settings::review_legacy_report_layout,/);
+  assert.doesNotMatch(read('permissions/preview-output.toml'), /\breview_legacy_report_layout\b/);
+
+  const home = JSON.parse(read('capabilities/main.json'));
+  assert.deepEqual(home.windows, ['main']);
+  assert.equal(home.local, true);
+  assert.equal(home.remote, undefined);
+  assert.ok(home.permissions.includes('snap-local-commands'));
+  for (const viewer of ['scene-output', 'region-output']) {
+    assert.ok(!JSON.parse(read('capabilities/' + viewer + '.json')).permissions.includes('snap-local-commands'));
+  }
 });
