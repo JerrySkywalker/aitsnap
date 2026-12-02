@@ -4,6 +4,7 @@
 
 use crate::{
     Project, UiResult, background, word_docx,
+    word_stage::PrivateStage,
     word_worker::{self, ImageProof, Operation, Outcome, Request},
 };
 use aitsnap_project_core::{
@@ -27,7 +28,7 @@ const WORD_PREFLIGHT: Duration = Duration::from_secs(20);
 const WORD_SAVE: Duration = Duration::from_secs(90);
 
 struct StaAdapter {
-    scratch_parent: PathBuf,
+    scratch_parent: ReportScratch,
 }
 
 impl StaAdapter {
@@ -38,9 +39,8 @@ impl StaAdapter {
         operation: Operation,
         images: &[PreparedImage],
     ) -> Result<Invocation, ()> {
-        let temporary = word_worker::new_stage(&self.scratch_parent).map_err(|_| ())?;
-        // Keep staging pinned for IPC. This handle drops before private cleanup.
-        let stage = ReportScratch::open(temporary.path()).map_err(|_| ())?;
+        let temporary = PrivateStage::create(&self.scratch_parent).map_err(|_| ())?;
+        let stage = temporary.scratch();
         stage
             .publish(word_worker::INPUT_DOCUMENT, document)
             .map_err(|_| ())?;
@@ -71,7 +71,7 @@ impl StaAdapter {
         } else {
             WORD_PREFLIGHT
         };
-        let response = word_worker::dispatch(&stage, &request, timeout)?;
+        let response = word_worker::dispatch(stage, &request, timeout)?;
         if response.outcome != Outcome::Complete {
             return Ok(Invocation::Failed(response.outcome));
         }

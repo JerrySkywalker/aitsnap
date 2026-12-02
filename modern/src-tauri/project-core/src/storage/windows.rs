@@ -32,6 +32,7 @@ use windows_sys::{
             ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
             RtlNtStatusToDosError, UNICODE_STRING,
         },
+        Security::SECURITY_DESCRIPTOR,
         Storage::FileSystem::{
             DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
             FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
@@ -404,6 +405,19 @@ fn open_native(
     disposition: u32,
     options: u32,
 ) -> io::Result<File> {
+    open_native_with_security(parent, name, access, share, disposition, options, null())
+}
+
+// The optional descriptor must remain valid for the duration of NtCreateFile.
+fn open_native_with_security(
+    parent: Option<&File>,
+    name: &[u16],
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+    security_descriptor: *const SECURITY_DESCRIPTOR,
+) -> io::Result<File> {
     let len = u16::try_from(size_of_val(name)).map_err(|_| io::ErrorKind::InvalidInput)?;
     let name = UNICODE_STRING {
         Length: len,
@@ -420,7 +434,7 @@ fn open_native(
             } else {
                 0
             },
-        SecurityDescriptor: null(),
+        SecurityDescriptor: security_descriptor,
         SecurityQualityOfService: null(),
     };
     let mut io_status = IO_STATUS_BLOCK::default();

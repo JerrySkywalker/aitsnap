@@ -916,8 +916,8 @@ impl ReportQueue {
     }
 
     #[cfg(windows)]
-    pub fn staging_parent(&self) -> PathBuf {
-        self.directory.path().to_owned()
+    pub fn staging_parent(&self) -> ReportScratch {
+        ReportScratch::from_directory(self.directory.clone())
     }
 
     fn lock(&self) -> Result<File, ProjectError> {
