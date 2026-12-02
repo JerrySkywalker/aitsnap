@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::storage;
+use super::{
+    ImportReceipt, MAX_DOCUMENT_BYTES, settings::verified_settings, verified_artifact_path,
+    verify_migrated_original,
+};
+use crate::{ProjectError, Workspace, storage};
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -69,6 +73,99 @@ pub(super) fn project_original_export(document: &Value) -> Option<LegacyOriginal
     })
 }
 
+impl Workspace {
+    /// Resolve an approved archived setting for one explicit native Save As.
+    pub fn legacy_original_export_suggestion(
+        &self,
+        source: &super::LegacySettingsSource,
+        id: &str,
+        digest: &str,
+    ) -> Result<Option<LegacyOriginalExportPreview>, ProjectError> {
+        let archive = self.root.child(OsStr::new("legacy"), false)?;
+        let receipt: ImportReceipt = archive.read_json("receipt.json", MAX_DOCUMENT_BYTES)?;
+        let mut suggestion = verified_settings(&archive, &receipt, source)?.original_export;
+        if let Some(naming) = &mut suggestion
+            && naming.name_issue == Some(LegacyOriginalNameIssue::CaptureContextRequired)
+            && let Some(name) =
+                imported_basename(self, &archive, &receipt, id, digest, naming.format)?
+        {
+            naming.suggested_name = name;
+            naming.name_issue = None;
+        }
+        Ok(suggestion)
+    }
+}
+
+fn imported_basename(
+    workspace: &Workspace,
+    archive: &storage::Directory,
+    receipt: &ImportReceipt,
+    id: &str,
+    digest: &str,
+    format: LegacyOriginalFormat,
+) -> Result<Option<String>, ProjectError> {
+    let invalid = || ProjectError::Integrity("selected original legacy import binding is invalid");
+    let mut candidates = receipt
+        .artifacts
+        .iter()
+        .enumerate()
+        .filter(|(_, artifact)| artifact.modern_asset_id.as_deref() == Some(id));
+    let Some((ordinal, artifact)) = candidates.next() else {
+        return Ok(None);
+    };
+    if candidates.next().is_some()
+        || artifact.kind != "ORIGINAL"
+        || artifact.modern_sha256.as_deref() != Some(digest)
+    {
+        return Err(invalid());
+    }
+    let relative = verified_artifact_path(archive, receipt, Some(ordinal))?.ok_or_else(invalid)?;
+    if !artifact.source_digest_was_declared {
+        return Ok(None);
+    }
+    let record = verify_migrated_original(archive, artifact, workspace, id, digest)?;
+    let region = artifact.region_id.as_deref().ok_or_else(invalid)?;
+    let expected_context = format!("Legacy batch {} / {region}", artifact.batch_id);
+    // The import keeps a display label, so equal pixels cannot disambiguate aliases.
+    let ambiguous_context = receipt
+        .artifacts
+        .iter()
+        .filter(|candidate| {
+            candidate.kind == "ORIGINAL"
+                && candidate.modern_sha256.as_deref() == Some(digest)
+                && candidate
+                    .region_id
+                    .as_deref()
+                    .is_some_and(|candidate_region| {
+                        format!("Legacy batch {} / {candidate_region}", candidate.batch_id)
+                            == expected_context
+                    })
+        })
+        .nth(1)
+        .is_some();
+    if record.context != expected_context || ambiguous_context {
+        return Err(invalid());
+    }
+    Ok(safe_historical_basename(&relative, format).map(str::to_owned))
+}
+
+fn safe_historical_basename(relative: &str, format: LegacyOriginalFormat) -> Option<&str> {
+    let mut basename = None;
+    for component in relative.split(['/', '\\']) {
+        storage::validate_component(OsStr::new(component)).ok()?;
+        basename = Some(component);
+    }
+    let basename = basename?;
+    let (stem, extension) = basename.rsplit_once('.')?;
+    let matches_format = extension.eq_ignore_ascii_case(format.extension())
+        || (format == LegacyOriginalFormat::Jpeg && extension.eq_ignore_ascii_case("jpg"));
+    if !matches_format {
+        return None;
+    }
+    literal_stem(stem).ok()?;
+    Some(basename)
+}
+
 fn literal_stem(template: &str) -> Result<&str, LegacyOriginalNameIssue> {
     use LegacyOriginalNameIssue::{CaptureContextRequired, UnsupportedTemplate};
 
@@ -110,6 +207,42 @@ fn literal_stem(template: &str) -> Result<&str, LegacyOriginalNameIssue> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn historical_basename_accepts_only_safe_matching_windows_components() {
+        assert_eq!(
+            safe_historical_basename(r"trusted\2024/Owned Run 37.PNG", LegacyOriginalFormat::Png),
+            Some("Owned Run 37.PNG")
+        );
+        assert_eq!(
+            safe_historical_basename("region/复验.第2组.jpg", LegacyOriginalFormat::Jpeg),
+            Some("复验.第2组.jpg")
+        );
+        for relative in [
+            "../ok.png",
+            "sub/../ok.png",
+            "sub/./ok.png",
+            "/ok.png",
+            r"C:\ok.png",
+            r"\\server\folder\ok.png",
+            "double//ok.png",
+            "folder/aux.png",
+            "con/ok.png",
+            "sub/word:ads.png",
+            "empty/",
+            "folder/.png",
+            "folder/ok .png",
+            "folder/ok.jpg",
+            "folder/ok.png ",
+            "folder/\u{202e}ok.png",
+        ] {
+            assert_eq!(
+                safe_historical_basename(relative, LegacyOriginalFormat::Png),
+                None,
+                "unexpected basename for {relative:?}"
+            );
+        }
+    }
 
     #[test]
     fn qt_unchanged_literals_and_each_archived_codec_are_exact_suggestions() {

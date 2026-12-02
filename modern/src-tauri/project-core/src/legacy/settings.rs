@@ -106,17 +106,14 @@ impl LegacyProfilePreview {
     }
 }
 
-fn settings_sources(
-    archive: &storage::Directory,
-) -> Result<Vec<LegacySettingsSource>, ProjectError> {
-    let receipt: ImportReceipt = archive.read_json("receipt.json", MAX_DOCUMENT_BYTES)?;
+fn settings_sources(receipt: &ImportReceipt) -> Result<Vec<LegacySettingsSource>, ProjectError> {
     if receipt.schema_version != 1 || !(1..=MAX_INPUTS).contains(&receipt.sources.len()) {
         return Err(ProjectError::Integrity(
             "legacy receipt schema or size changed",
         ));
     }
     let mut result = Vec::new();
-    for (index, row) in receipt.sources.into_iter().enumerate() {
+    for (index, row) in receipt.sources.iter().enumerate() {
         if row.archive != format!("document-{:04}.json", index + 1) || !is_id(&row.sha256) {
             return Err(ProjectError::Integrity(
                 "legacy receipt source identity changed",
@@ -124,8 +121,8 @@ fn settings_sources(
         }
         if matches!(row.kind, InputKind::Settings) {
             result.push(LegacySettingsSource {
-                archive: row.archive,
-                sha256: row.sha256,
+                archive: row.archive.clone(),
+                sha256: row.sha256.clone(),
                 schema_version: row.legacy_schema,
             });
         }
@@ -136,7 +133,9 @@ fn settings_sources(
 impl Workspace {
     pub fn legacy_settings_sources(&self) -> Result<Vec<LegacySettingsSource>, ProjectError> {
         match self.root.child(OsStr::new("legacy"), false) {
-            Ok(archive) => settings_sources(&archive),
+            Ok(archive) => {
+                settings_sources(&archive.read_json("receipt.json", MAX_DOCUMENT_BYTES)?)
+            }
             Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(Vec::new())
             }
@@ -149,19 +148,28 @@ impl Workspace {
         source: &LegacySettingsSource,
     ) -> Result<LegacySettingsPreview, ProjectError> {
         let archive = self.root.child(OsStr::new("legacy"), false)?;
-        if !settings_sources(&archive)?.contains(source) {
-            return Err(ProjectError::Conflict(
-                "selected legacy settings source changed",
-            ));
-        }
-        let bytes = archive.read_bounded(&source.archive, MAX_DOCUMENT_BYTES)?;
-        if storage::sha256(&bytes) != source.sha256 {
-            return Err(ProjectError::Integrity(
-                "archived legacy settings digest changed",
-            ));
-        }
-        project(&bytes, source.clone())
+        let receipt = archive.read_json("receipt.json", MAX_DOCUMENT_BYTES)?;
+        verified_settings(&archive, &receipt, source)
     }
+}
+
+pub(super) fn verified_settings(
+    archive: &storage::Directory,
+    receipt: &ImportReceipt,
+    source: &LegacySettingsSource,
+) -> Result<LegacySettingsPreview, ProjectError> {
+    if !settings_sources(receipt)?.contains(source) {
+        return Err(ProjectError::Conflict(
+            "selected legacy settings source changed",
+        ));
+    }
+    let bytes = archive.read_bounded(&source.archive, MAX_DOCUMENT_BYTES)?;
+    if storage::sha256(&bytes) != source.sha256 {
+        return Err(ProjectError::Integrity(
+            "archived legacy settings digest changed",
+        ));
+    }
+    project(&bytes, source.clone())
 }
 
 fn project(

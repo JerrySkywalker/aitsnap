@@ -21,11 +21,11 @@ Open Capture Controls to configure the primary and secondary shortcuts, pause sh
 
 Select a saved original, choose PNG, JPEG or BMP in the original export format field, and click **另存原图副本**. Confirm the destination in the Windows Save As dialog. PNG preserves the stored bytes. BMP preserves transparency. JPEG uses a white background and quality 90. Choose a new destination name because export refuses to overwrite existing files.
 
-An imported settings archive can suggest its original format and a valid literal filename when the **原图副本的归档导出建议** panel is available. Select **按归档建议另存所选原图** to review the suggestion in Save As. A template that depends on unavailable capture-time context uses the displayed default suggestion. Keep or change the suggested filename in the dialog.
+An imported settings archive can suggest its original format and a valid literal filename when the **原图副本的归档导出建议** panel is available. Select **按归档建议另存所选原图** to review the suggestion in Save As. For a template that needs unavailable capture-time context, Save As can suggest the verified historical basename of a selected imported original. Otherwise it uses the displayed default suggestion. Keep or change the suggested filename in the dialog.
 
 选中已保存的原图，在「原图导出格式」中选择 PNG、JPEG 或 BMP，点击「另存原图副本」。在 Windows 另存为对话框中确认路径。PNG 保留原图字节，BMP 保留透明度，JPEG 使用白底和质量 90。请选用新文件名，导出会拒绝覆盖现有文件。
 
-旧设置归档含受支持的导出偏好时，可以在「原图副本的归档导出建议」中查看格式和文件名。点击「按归档建议另存所选原图」再确认路径。需要原捕获上下文的模板使用界面显示的默认建议，可在对话框中修改。
+旧设置归档含受支持的导出偏好时，可以在「原图副本的归档导出建议」中查看格式和文件名。点击「按归档建议另存所选原图」再确认路径。模板需要的捕获上下文缺失时，另存为可为通过校验的所选导入原图建议历史文件名。其他情况使用界面显示的默认建议，可在对话框中修改。
 
 ## Batch capture / 多区域采集
 

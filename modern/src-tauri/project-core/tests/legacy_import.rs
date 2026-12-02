@@ -84,6 +84,128 @@ fn batch(id: &str, layout: &str, name: &str, sha: &str) -> Value {
 }
 
 #[test]
+fn dynamic_original_export_uses_only_an_exact_archive_binding() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let nested = root.join("synthetic");
+    fs::create_dir(&nested).unwrap();
+    let image = encode(ImageFormat::Png);
+    let source_digest = digest(&image);
+    fs::write(nested.join("Owned Run 37.PNG"), &image).unwrap();
+    fs::write(nested.join("Other Run 38.PNG"), &image).unwrap();
+
+    let first_settings = root.join("settings-png.json");
+    let second_settings = root.join("settings-bmp.json");
+    let mut preferences = settings(6);
+    preferences["format"] = json!("PNG");
+    preferences["filenameTemplate"] = json!("Historic-{test}-{number}");
+    put(&first_settings, preferences.clone());
+    preferences["format"] = json!("BMP");
+    put(&second_settings, preferences);
+    let manifest = root.join("batch.json");
+    let mut batch_doc = batch(
+        "capture-run",
+        "batch",
+        r"synthetic\Owned Run 37.PNG",
+        &source_digest,
+    );
+    batch_doc["artifacts"].as_array_mut().unwrap().push(json!({
+        "artifactId":"capture-2","kind":"ORIGINAL","regionId":"region2",
+        "relativePath":"synthetic/Other Run 38.PNG","sha256":source_digest,"saveStatus":"SAVED"
+    }));
+    put(&manifest, batch_doc.clone());
+
+    let destination = root.join("Modern");
+    let receipt = import_new(
+        &[
+            Input {
+                kind: InputKind::Settings,
+                path: first_settings,
+            },
+            Input {
+                kind: InputKind::Settings,
+                path: second_settings,
+            },
+            Input {
+                kind: InputKind::Batch,
+                path: manifest,
+            },
+        ],
+        &destination,
+    )
+    .unwrap();
+    let workspace = Workspace::open(&destination).unwrap();
+    let sources = workspace.legacy_settings_sources().unwrap();
+    let first = &receipt.artifacts[0];
+    let id = first.modern_asset_id.as_deref().unwrap();
+    let sha = first.modern_sha256.as_deref().unwrap();
+    let resolve =
+        |format: usize| workspace.legacy_original_export_suggestion(&sources[format], id, sha);
+    let approved = resolve(0).unwrap().unwrap();
+    assert_eq!(approved.suggested_name, "Owned Run 37.PNG");
+    assert_eq!(approved.name_issue, None);
+    let wrong_extension = resolve(1).unwrap().unwrap();
+    assert_eq!(wrong_extension.suggested_name, "capture.bmp");
+    assert!(wrong_extension.name_issue.is_some());
+
+    let new = workspace
+        .ingest_rgba(1, 1, &[4, 3, 2, 255], "New current original")
+        .unwrap();
+    let unlinked = workspace
+        .legacy_original_export_suggestion(&sources[0], &new.id, &new.sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unlinked.suggested_name, "capture.png");
+    assert!(unlinked.name_issue.is_some());
+    assert!(
+        workspace
+            .legacy_original_export_suggestion(&sources[0], id, &"0".repeat(64))
+            .is_err()
+    );
+
+    let archived_manifest = destination.join("legacy").join(&receipt.sources[2].archive);
+    let archive_bytes = fs::read(&archived_manifest).unwrap();
+    let changed = [&archive_bytes[..], b"\n"].concat();
+    fs::write(&archived_manifest, changed).unwrap();
+    assert!(resolve(0).is_err());
+    fs::write(&archived_manifest, archive_bytes).unwrap();
+
+    let archive_image = destination.join("legacy").join(&first.archive);
+    fs::write(&archive_image, b"corrupt synthetic image").unwrap();
+    assert!(resolve(0).is_err());
+    fs::write(&archive_image, &image).unwrap();
+
+    let receipt_file = destination.join("legacy/receipt.json");
+    let clean_receipt = serde_json::to_value(&receipt).unwrap();
+    let mut duplicate = clean_receipt.clone();
+    duplicate["artifacts"][1]["modern_asset_id"] = json!(id);
+    put(&receipt_file, duplicate);
+    assert!(resolve(0).is_err());
+
+    let second = receipt.artifacts[1].modern_asset_id.as_deref().unwrap();
+    assert_eq!(receipt.artifacts[1].modern_sha256.as_deref(), Some(sha));
+    let mut swapped = clean_receipt.clone();
+    swapped["artifacts"][0]["modern_asset_id"] = json!(second);
+    swapped["artifacts"][1]["modern_asset_id"] = json!(id);
+    put(&receipt_file, swapped);
+    assert!(resolve(0).is_err());
+
+    // Older batches may omit the independent source checksum. Keep the neutral suggestion.
+    batch_doc["artifacts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    let old_bytes = put(&archived_manifest, batch_doc);
+    let mut older = clean_receipt;
+    older["sources"][2]["sha256"] = json!(digest(&old_bytes));
+    older["artifacts"][0]["source_digest_was_declared"] = json!(false);
+    put(&receipt_file, older);
+    let without_source_digest = resolve(0).unwrap().unwrap();
+    assert_eq!(without_source_digest.suggested_name, "capture.png");
+    assert!(without_source_digest.name_issue.is_some());
+}
+
+#[test]
 fn imports_both_capture_layouts_and_retains_source_bytes() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();

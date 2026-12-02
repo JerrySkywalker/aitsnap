@@ -10,7 +10,7 @@ export type {Source as LegacySettingsSource};
 type ExportFormat = "png" | "jpeg" | "bmp";
 const exportNameIssue = {
   missingTemplate: '归档中没有文件名模板，另存为会建议默认名称。',
-  captureContextRequired: '模板需要原捕获时的结构化上下文，另存为会建议默认名称。',
+  captureContextRequired: '模板需要原捕获时的结构化上下文。已验证的旧原图可在另存为中建议历史文件名，其他情况使用显示的默认名称。',
   unsupportedTemplate: '模板格式超出可直接使用的范围，另存为会建议默认名称。',
 };
 type Region = {name: string; enabled: boolean; rect: CaptureRect};

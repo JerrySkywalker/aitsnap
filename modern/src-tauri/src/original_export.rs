@@ -21,12 +21,10 @@ pub async fn export_original_copy(
         let project = app.state::<Project>();
         let extensions = format.extensions();
         let file_name = if let Some(source) = archive_source {
-            let preview = project
+            let naming = project
                 .workspace
-                .preview_legacy_settings(&source)
-                .map_err(|error| error.to_string())?;
-            let naming = preview
-                .original_export
+                .legacy_original_export_suggestion(&source, &asset_id, &sha256)
+                .map_err(|error| format!("无法核验旧归档与所选原图的关联。{error}"))?
                 .ok_or("此归档没有可用于另存为的图像格式。")?;
             let archived_format = match naming.format {
                 LegacyOriginalFormat::Png => OriginalExportFormat::Png,

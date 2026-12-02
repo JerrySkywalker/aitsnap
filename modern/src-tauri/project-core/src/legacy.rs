@@ -528,12 +528,21 @@ fn verify_receipt_bindings(
     archive: &storage::Directory,
     receipt: &ImportReceipt,
 ) -> Result<(), ProjectError> {
+    verified_artifact_path(archive, receipt, None).map(drop)
+}
+
+fn verified_artifact_path(
+    archive: &storage::Directory,
+    receipt: &ImportReceipt,
+    select: Option<usize>,
+) -> Result<Option<String>, ProjectError> {
     let invalid = || ProjectError::Integrity("legacy artifact does not match its capture manifest");
     if receipt.schema_version != 1 || !(1..=MAX_INPUTS).contains(&receipt.sources.len()) {
         return Err(invalid());
     }
 
     let mut rows = receipt.artifacts.iter().enumerate();
+    let mut path = None;
     let mut batches = HashSet::new();
     for (index, source) in receipt.sources.iter().enumerate() {
         if source.archive != format!("document-{:04}.json", index + 1) {
@@ -574,12 +583,40 @@ fn verify_receipt_bindings(
             {
                 return Err(invalid());
             }
+            if select == Some(ordinal) {
+                if source.legacy_schema != batch.schema_version || expected.kind != "ORIGINAL" {
+                    return Err(invalid());
+                }
+                path = expected.relative_path.clone();
+            }
         }
     }
-    if rows.next().is_some() {
+    if rows.next().is_some() || (select.is_some() && path.is_none()) {
         return Err(invalid());
     }
-    Ok(())
+    Ok(path)
+}
+
+fn verify_migrated_original(
+    archive: &storage::Directory,
+    artifact: &ArtifactReceipt,
+    workspace: &Workspace,
+    id: &str,
+    digest: &str,
+) -> Result<crate::Asset, ProjectError> {
+    let (record, _) = workspace.read_original(id)?;
+    let retained = archive.read_bounded(&artifact.archive, MAX_PNG_BYTES)?;
+    if storage::sha256(&retained) != artifact.source_sha256 {
+        return Err(ProjectError::Integrity("legacy original digest is invalid"));
+    }
+    let decoded = decode_legacy(&retained, format_of(&retained)?)?;
+    let migrated_png = image::encode(decoded.width(), decoded.height(), decoded.as_raw())?;
+    if record.sha256 != digest || storage::sha256(&migrated_png) != digest {
+        return Err(ProjectError::Integrity(
+            "migrated asset does not match the legacy original",
+        ));
+    }
+    Ok(record)
 }
 
 pub fn inspect(workspace: &Path) -> Result<Vec<u8>, ProjectError> {
@@ -614,22 +651,13 @@ pub fn inspect(workspace: &Path) -> Result<Vec<u8>, ProjectError> {
     }
     let assets = root.child(OsStr::new("assets"), false)?;
     let migrated = Workspace { root, assets };
-    for artifact in receipt.artifacts {
-        match (artifact.modern_asset_id, artifact.modern_sha256) {
+    for artifact in &receipt.artifacts {
+        match (
+            artifact.modern_asset_id.as_deref(),
+            artifact.modern_sha256.as_deref(),
+        ) {
             (Some(id), Some(digest)) if artifact.kind == "ORIGINAL" => {
-                let (record, _) = migrated.read_original(&id)?;
-                let retained = archive.read_bounded(&artifact.archive, MAX_PNG_BYTES)?;
-                if storage::sha256(&retained) != artifact.source_sha256 {
-                    return Err(ProjectError::Integrity("legacy original digest is invalid"));
-                }
-                let decoded = decode_legacy(&retained, format_of(&retained)?)?;
-                let migrated_png =
-                    image::encode(decoded.width(), decoded.height(), decoded.as_raw())?;
-                if record.sha256 != digest || storage::sha256(&migrated_png) != digest {
-                    return Err(ProjectError::Integrity(
-                        "migrated asset does not match the legacy original",
-                    ));
-                }
+                verify_migrated_original(&archive, artifact, &migrated, id, digest)?;
             }
             (None, None) if artifact.kind != "ORIGINAL" => {}
             _ => return Err(ProjectError::Integrity("legacy asset binding is invalid")),
