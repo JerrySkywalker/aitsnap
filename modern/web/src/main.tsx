@@ -23,6 +23,7 @@ type Display = { id:string; bounds:Rect; dpi_x:number|null; dpi_y:number|null; p
 type CaptureOptions = { displays:Display[]; layoutEpoch:number; globalShortcutActive:boolean; preferredPreviewFps:number; clipboardCaptureId:string|null };
 type Asset = { id:string; width:number; height:number; context:string; sha256:string; createdAtUnixMs:number };
 type SceneRevision = { id:string; name:string; savedAtUnixMs:number };
+type OriginalExportFormat = "png" | "jpeg" | "bmp";
 type ExportReceipt = { sha256:string; bytes:number; width:number; height:number };
 const initialRect: Rect = {x:0,y:0,width:1,height:1};
 const fields: Array<[keyof Rect,string]> = [['x','X'],['y','Y'],['width','宽度'],['height','高度']];
@@ -123,6 +124,7 @@ function App() {
   const [reportLayout,setReportLayout]=useState<ReportLayout>(defaultReportLayout);
   const [assets,setAssets]=useState<Asset[]>([]);
   const [selected,setSelected]=useState('');
+  const [originalExportFormat,setOriginalExportFormat]=useState<OriginalExportFormat>('png');
   const [history, setHistory] = useState<History>({
     current: {width: 1280, height: 720, layers: []}, past: [], future: [],
   });
@@ -318,6 +320,19 @@ function App() {
           await invoke('copy_workspace_image', {source: {kind: 'original', assetId: asset.id}});
           setStatus('所选原图已复制到剪贴板。');
         })}>复制所选原图</button>
+        <label>原图导出格式<select value={originalExportFormat} disabled={busy || !asset}
+          onChange={event => setOriginalExportFormat(event.target.value as OriginalExportFormat)}>
+          <option value="png">PNG（原样）</option>
+          <option value="jpeg">JPEG（白底）</option>
+          <option value="bmp">BMP</option>
+        </select></label>
+        <button type="button" disabled={busy || !asset} onClick={() => void run(async () => {
+          if (!asset) return;
+          const output = await invoke<ExportReceipt|null>('export_original_copy',{
+            assetId:asset.id, sha256:asset.sha256, format:originalExportFormat,
+          });
+          setStatus(output ? '已导出原图副本 · '+originalExportFormat.toUpperCase()+' · '+output.bytes+' 字节。' : '已取消导出。');
+        })}>另存原图副本</button>
         <div className="assets">{assets.length ? assets.map(entry=>
           <button type="button" aria-pressed={entry.id===asset?.id} key={entry.id} onClick={()=>setSelected(entry.id)}>
             {entry.context||'截图'} · {entry.width} × {entry.height}

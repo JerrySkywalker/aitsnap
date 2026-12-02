@@ -8,6 +8,8 @@ mod capture_profiles;
 mod image;
 #[cfg(feature = "legacy-import")]
 pub mod legacy;
+#[cfg(feature = "original-export")]
+mod original_export;
 mod scenes;
 mod storage;
 pub mod word;
@@ -19,6 +21,8 @@ pub use capture_control_preferences::CaptureControlPreferenceSnapshot;
 pub use capture_profiles::{
     CaptureProfile, CaptureProfileRevision, CaptureRegion, is_capture_profile_id,
 };
+#[cfg(feature = "original-export")]
+pub use original_export::OriginalExportFormat;
 pub use scenes::SceneRevision;
 
 use serde::{Deserialize, Serialize};

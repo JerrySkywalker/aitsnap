@@ -34,6 +34,7 @@ commands.allow = [
   "open_scene_output",
   "update_scene_output",
   "export_png",
+  "export_original_copy",
   "scene_history",
   "save_scene_revision",
   "open_scene_revision",

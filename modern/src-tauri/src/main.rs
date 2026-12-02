@@ -5,6 +5,7 @@ mod batch;
 mod chrome;
 mod hotkey;
 mod legacy_settings;
+mod original_export;
 mod output;
 mod preview;
 
@@ -500,6 +501,7 @@ fn main() {
             thumbnail,
             render_preview,
             export_png,
+            original_export::export_original_copy,
             scene_history,
             save_scene_revision,
             open_scene_revision,
