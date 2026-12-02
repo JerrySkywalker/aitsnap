@@ -17,6 +17,16 @@ Add saved originals to a scene. Crop, rotate, lock, reorder, align or group laye
 
 Open Capture Controls to configure the primary and secondary shortcuts, pause shortcuts, or restore the workbench from the tray. A shortcut opens the workbench or loads a capture profile. The tray can keep the workbench hidden on launch or minimize and can exit the app. Copy opens a native confirmation with the selected source and a digest of the prepared frame.
 
+## Save a copy of an original / 另存原图副本
+
+Select a saved original, choose PNG, JPEG or BMP in the original export format field, and click **另存原图副本**. Confirm the destination in the Windows Save As dialog. PNG preserves the stored bytes. BMP preserves transparency. JPEG uses a white background and quality 90. Choose a new destination name because export refuses to overwrite existing files.
+
+An imported settings archive can suggest its original format and a valid literal filename when the **原图副本的归档导出建议** panel is available. Select **按归档建议另存所选原图** to review the suggestion in Save As. A template that depends on unavailable capture-time context uses the displayed default suggestion. Keep or change the suggested filename in the dialog.
+
+选中已保存的原图，在「原图导出格式」中选择 PNG、JPEG 或 BMP，点击「另存原图副本」。在 Windows 另存为对话框中确认路径。PNG 保留原图字节，BMP 保留透明度，JPEG 使用白底和质量 90。请选用新文件名，导出会拒绝覆盖现有文件。
+
+旧设置归档含受支持的导出偏好时，可以在「原图副本的归档导出建议」中查看格式和文件名。点击「按归档建议另存所选原图」再确认路径。需要原捕获上下文的模板使用界面显示的默认建议，可在对话框中修改。
+
 ## Batch capture / 多区域采集
 
 Add physical rectangles from the display map to a capture batch. Choose whether to keep originals, copy one selected region to the clipboard, or do both. A saved profile retains the full display layout. After the display layout changes, review the physical rectangles and confirm the new layout before capture. Batch history records selected rectangles and digests, plus completion or interruption. The copy-only route writes its history without saving an image.
