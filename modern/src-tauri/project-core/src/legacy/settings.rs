@@ -5,6 +5,7 @@ use crate::{
     ProjectError, Workspace,
     capture_profiles::{CaptureProfile, CaptureRegion, LegacySettingsSource},
     is_id, storage,
+    word::ReportLayout,
 };
 use aitsnap_capture_core::{Display, Rect};
 use serde::Serialize;
@@ -19,6 +20,7 @@ pub struct LegacySettingsPreview {
     pub start_in_tray: Option<bool>,
     pub preview_fps: Option<u8>,
     pub capture_context: LegacyCaptureContextPreview,
+    pub word_report_layout: Option<ReportLayout>,
     pub profiles: Vec<LegacyProfilePreview>,
     pub archived_only: Vec<String>,
 }
@@ -192,12 +194,22 @@ fn project(
         .filter(|rate| matches!(*rate, 1 | 2 | 5))
         .map(|rate| rate as u8);
     let capture_context = project_capture_context(&document)?;
+    let report = document.get("wordReport");
+    let word_report_layout = match report
+        .and_then(|setting| setting.get("layout"))
+        .and_then(Value::as_str)
+    {
+        Some("inline") => Some(ReportLayout::Inline),
+        Some("table") => Some(ReportLayout::Table),
+        _ => None,
+    };
     let mut archived_only: Vec<_> = settings
         .preferences
         .keys()
         .filter(|key| match key.as_str() {
             "startInTray" => start_in_tray.is_none(),
             "livePreview" => preview_fps.is_none(),
+            "wordReport" => word_report_layout.is_none(),
             name if CONTEXT_FIELDS.contains(&name) => {
                 capture_context.text.is_none()
                     || capture_context
@@ -218,6 +230,20 @@ fn project(
             "followScreen" => Some("livePreview.followScreen".to_owned()),
             "fps" => None,
             _ => Some("livePreview.otherFields".to_owned()),
+        }));
+    }
+    if let Some(report) = report
+        .and_then(Value::as_object)
+        .filter(|_| word_report_layout.is_some())
+    {
+        archived_only.extend(report.keys().filter_map(|key| match key.as_str() {
+            "enabled" => Some("wordReport.enabled".to_owned()),
+            "documentPath" => Some("wordReport.documentPath".to_owned()),
+            "targetMode" => Some("wordReport.targetMode".to_owned()),
+            "itemMode" => Some("wordReport.itemMode".to_owned()),
+            "text" => Some("wordReport.text".to_owned()),
+            "layout" => None,
+            _ => Some("wordReport.otherFields".to_owned()),
         }));
     }
     for field in [
@@ -255,6 +281,7 @@ fn project(
         start_in_tray,
         preview_fps,
         capture_context,
+        word_report_layout,
         profiles,
         archived_only,
     })
@@ -627,6 +654,79 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_word_report_layout_values_project_across_legacy_schemas() {
+        for version in 1..=6 {
+            let base = fixture(version);
+            let missing = projected(base.clone(), version);
+            assert_eq!(missing.word_report_layout, None);
+            assert!(
+                missing
+                    .archived_only
+                    .iter()
+                    .any(|name| name == "wordReport")
+            );
+            let mut without_report = base.clone();
+            without_report.as_object_mut().unwrap().remove("wordReport");
+            assert_eq!(projected(without_report, version).word_report_layout, None);
+            for (value, expected) in [
+                ("inline", ReportLayout::Inline),
+                ("table", ReportLayout::Table),
+            ] {
+                let mut input = base.clone();
+                input["wordReport"] = json!({
+                    "layout": value,
+                    "enabled": true,
+                    "documentPath": "C:/outside/report.docx",
+                    "targetMode": "specified",
+                    "itemMode": "composites",
+                    "text": {"titleTemplate": "archive only"},
+                    "other": "archive only",
+                });
+                let preview = projected(input, version);
+                assert_eq!(preview.word_report_layout, Some(expected));
+                assert_eq!(
+                    serde_json::to_value(&preview).unwrap()["wordReportLayout"],
+                    value
+                );
+                assert_eq!(
+                    preview
+                        .archived_only
+                        .iter()
+                        .filter(|name| name.starts_with("wordReport"))
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    [
+                        "wordReport.documentPath",
+                        "wordReport.enabled",
+                        "wordReport.itemMode",
+                        "wordReport.otherFields",
+                        "wordReport.targetMode",
+                        "wordReport.text",
+                    ]
+                );
+            }
+            for invalid in [
+                json!(null),
+                json!(false),
+                json!("TABLE"),
+                json!("table "),
+                json!("columns"),
+            ] {
+                let mut input = base.clone();
+                input["wordReport"]["layout"] = invalid;
+                let preview = projected(input, version);
+                assert_eq!(preview.word_report_layout, None);
+                assert!(
+                    preview
+                        .archived_only
+                        .iter()
+                        .any(|name| name == "wordReport")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_schemas_project_only_explicit_safe_values() {
         for version in 1..=6 {
             let preview = projected(fixture(version), version);
@@ -659,7 +759,9 @@ mod tests {
         let path = temporary.path().join("owned-workspace");
         let workspace = Workspace::ensure_root(path.clone(), true).unwrap();
         let archive = workspace.root.child(OsStr::new("legacy"), true).unwrap();
-        let old = serde_json::to_vec(&fixture(6)).unwrap();
+        let mut settings = fixture(6);
+        settings["wordReport"]["layout"] = json!("table");
+        let old = serde_json::to_vec(&settings).unwrap();
         let sha256 = storage::sha256(&old);
         let manifest = json!({"schema_version":1,"artifacts":[],
             "sources":[{"kind":"settings","archive":"document-0001.json",
@@ -675,7 +777,13 @@ mod tests {
             .unwrap();
 
         let selection = workspace.legacy_settings_sources().unwrap().remove(0);
-        workspace.preview_legacy_settings(&selection).unwrap();
+        assert_eq!(
+            workspace
+                .preview_legacy_settings(&selection)
+                .unwrap()
+                .word_report_layout,
+            Some(ReportLayout::Table)
+        );
         assert!(workspace.list_capture_profiles().unwrap().is_empty());
         let saved = workspace
             .save_legacy_capture_profile(&selection, 0, displays())
@@ -702,7 +810,8 @@ mod tests {
         assert_eq!(record["legacyOrigin"]["profileIndex"], 0);
         let archived = path.join("legacy").join(&selection.archive);
         assert_eq!(std::fs::read(&archived).unwrap(), old);
-        std::fs::write(&archived, b"changed synthetic archive").unwrap();
+        settings["wordReport"]["layout"] = json!("inline");
+        std::fs::write(&archived, serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(workspace.preview_legacy_settings(&selection).is_err());
         assert!(
             workspace

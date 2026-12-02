@@ -8,6 +8,7 @@ use aitsnap_capture_core::{Display, displays};
 use aitsnap_project_core::{
     CaptureProfileRevision,
     legacy::{LegacySettingsPreview, LegacySettingsSource},
+    word::ReportLayout,
 };
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
 use serde::{Deserialize, Serialize};
@@ -168,6 +169,55 @@ pub async fn review_legacy_capture_context(
             return Err("截图上下文预览已更新。请重新核对归档。".into());
         }
         Ok(Some(draft))
+    })
+    .await
+}
+
+fn describe_report_layout(layout: ReportLayout) -> &'static str {
+    match layout {
+        ReportLayout::Inline => "单列图片",
+        ReportLayout::Table => "两列表格",
+    }
+}
+
+#[tauri::command]
+pub async fn review_legacy_report_layout(
+    app: AppHandle,
+    window: WebviewWindow,
+    source: LegacySettingsSource,
+    expected_layout: ReportLayout,
+    current_layout: ReportLayout,
+) -> UiResult<Option<ReportLayout>> {
+    owned(&window)?;
+    background(move || {
+        let project = app.state::<Project>();
+        let verify = || {
+            let layout = project
+                .workspace
+                .preview_legacy_settings(&source)
+                .map_err(|error| error.to_string())?
+                .word_report_layout;
+            match layout {
+                Some(value) if value == expected_layout => Ok(value),
+                _ => Err("报告排版预览已更新。请重新核对归档。".to_owned()),
+            }
+        };
+        let layout = verify()?;
+        if !confirm(
+            &window,
+            "确认填入报告排版",
+            format!(
+                "{}（schema {}）\nSHA-256 {}\n\n将当前报告草稿的排版从「{}」改为「{}」。\n此操作只修改草稿。",
+                source.archive,
+                source.schema_version,
+                source.sha256,
+                describe_report_layout(current_layout),
+                describe_report_layout(layout),
+            ),
+        ) {
+            return Ok(None);
+        }
+        verify().map(Some)
     })
     .await
 }

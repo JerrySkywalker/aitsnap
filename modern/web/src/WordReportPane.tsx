@@ -2,12 +2,13 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { reportLayoutLabels, type ReportLayout } from './reportLayoutDraft';
 
 type Asset = {id:string; context:string};
 type Scene = {width:number; height:number; layers:{assetId:string; x:number; y:number; width:number; height:number}[]};
 type ReportState = 'QUEUED' | 'PREPARED' | 'COMMITTED' | 'UNCERTAIN' | 'CANCELLED' | 'ROLLED_BACK' | 'NO_WRITE';
 type Mode = 'create' | 'append';
-type Layout = 'inline' | 'table';
+
 type Source = {kind:'original'; assetId:string; caption:string} | {kind:'composite'; scene:Scene; caption:string};
 type Picked = {id:number; source:Source; label:string};
 type Report = {
@@ -23,11 +24,17 @@ function dailyName() {
   return 'AITSnap-'+today.getFullYear()+'-'+two(today.getMonth()+1)+'-'+two(today.getDate())+'.docx';
 }
 
-export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
+export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDraft}: {
+  asset?: Asset;
+  scene: Scene;
+  layout: ReportLayout;
+  onLayoutChange: (layout: ReportLayout) => void;
+  onQueueDraft: () => void;
+}) {
   const [items,setItems]=useState<Picked[]>([]);
   const [reports,setReports]=useState<Report[]>([]);
   const [mode,setMode]=useState<Mode>('create');
-  const [layout,setLayout]=useState<Layout>('inline');
+
   const [daily,setDaily]=useState(false);
   const [heading,setHeading]=useState('');
   const [status,setStatus]=useState('');
@@ -63,6 +70,7 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
     setItems(moved);
   };
   const enqueue=()=>void run(async()=>{
+    onQueueDraft();
     const result=await invoke<Report|null>('report_enqueue',{
       mode,layout,heading,items:items.map(item=>item.source),dailyName:daily?dailyName():null,
     });
@@ -119,8 +127,9 @@ export function WordReportPane({asset, scene}: {asset?:Asset; scene:Scene}) {
       <label>保存方式 <select disabled={busy} value={mode} onChange={event=>setMode(event.target.value as Mode)}>
         <option value="create">创建文档</option><option value="append">追加到文档</option>
       </select></label>
-      <label>排版 <select disabled={busy} value={layout} onChange={event=>setLayout(event.target.value as Layout)}>
-        <option value="inline">单列图片</option><option value="table">两列表格</option>
+      <label>排版 <select disabled={busy} value={layout} onChange={event=>onLayoutChange(event.target.value as ReportLayout)}>
+        <option value="inline">{reportLayoutLabels.inline}</option>
+        <option value="table">{reportLayoutLabels.table}</option>
       </select></label>
       <label><input type="checkbox" checked={daily} disabled={busy} onChange={event=>setDaily(event.target.checked)}/> 使用每日报告目标</label>
     </div>

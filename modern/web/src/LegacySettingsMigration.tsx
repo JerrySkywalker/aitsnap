@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRect } from './LiveCapturePreview';
+import { reportLayoutLabels, type ReportLayout, type ReportLayoutReview } from './reportLayoutDraft';
 
 type Source = {archive: string; sha256: string; schemaVersion: number};
 type Region = {name: string; enabled: boolean; rect: CaptureRect};
@@ -25,6 +26,7 @@ type Review = {
     startInTray: boolean | null;
     previewFps: number | null;
     captureContext: {text: string | null; fields: ContextField[]};
+    wordReportLayout: ReportLayout | null;
     profiles: Profile[];
     archivedOnly: string[];
   };
@@ -35,9 +37,12 @@ type Review = {
 
 const describeStartup = (enabled: boolean) => enabled ? '进入通知区域' : '显示工作台';
 
-export function LegacySettingsMigration({disabled, beginContextReview, onPreferencesApplied, onProfileSaved}: {
+export function LegacySettingsMigration({
+  disabled, beginContextReview, beginReportLayoutReview, onPreferencesApplied, onProfileSaved,
+}: {
   disabled: boolean;
   beginContextReview: () => (text: string) => boolean;
+  beginReportLayoutReview: (expected: ReportLayout) => ReportLayoutReview;
   onPreferencesApplied: (revision: string, startup: boolean | undefined) => Promise<void>;
   onProfileSaved: (cueId?: string) => void;
 }) {
@@ -121,6 +126,24 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
       : '核对期间已编辑当前草稿。请重新确认。');
   });
 
+  const fillReportLayout = () => void run(async () => {
+    const layout = review?.archived.wordReportLayout;
+    if (!review || !layout) return;
+    const reviewed = beginReportLayoutReview(layout);
+    const approved = await invoke<ReportLayout | null>('review_legacy_report_layout', {
+      source: review.archived.source, expectedLayout: layout, currentLayout: reviewed.current,
+    });
+    if (approved === null) {
+      setNotice('已取消填入报告排版。');
+    } else if (approved !== layout) {
+      setNotice('报告排版预览已更新。请重新核对归档。');
+    } else {
+      setNotice(reviewed.accept(approved)
+        ? '已填入 Word 报告的排版草稿。'
+        : '核对期间已修改排版或提交报告。请重新确认。');
+    }
+  });
+
   const previewRollback = () => void run(async () => {
     setRollbackReview(await invoke<RollbackReview>('preview_legacy_rollback'));
   });
@@ -200,6 +223,11 @@ export function LegacySettingsMigration({disabled, beginContextReview, onPrefere
           <button type="button" onClick={fillContext}>填入截图上下文草稿</button>
         </> : <p>此归档没有可填入的完整上下文草稿。</p>}
       </fieldset>
+      {review.archived.wordReportLayout && <fieldset disabled={busy}>
+        <legend>Word 报告排版草稿</legend>
+        <p>{reportLayoutLabels[review.archived.wordReportLayout]}</p>
+        <button type="button" onClick={fillReportLayout}>填入报告排版草稿</button>
+      </fieldset>}
       <label>旧采集配置<select value={profileIndex} disabled={busy} onChange={event => setProfileIndex(event.target.value)}>
         <option value="">选择一个配置</option>
         {review.archived.profiles.map(item => <option key={item.index} value={item.index}>

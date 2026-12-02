@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
 import { WordReportPane } from './WordReportPane';
+import { createReportLayoutDraft, defaultReportLayout, type ReportLayout } from './reportLayoutDraft';
 import { WorkbenchTitlebar } from './WorkbenchTitlebar';
 import { settleScenePublication, type SceneOutputEpoch, type ScenePublication } from './sceneOutputPublication';
 import { LiveCapturePreview, type CaptureRect as Rect } from './LiveCapturePreview';
@@ -118,6 +119,8 @@ function App() {
       return true;
     };
   };
+  const [reportLayoutDraft]=useState(createReportLayoutDraft);
+  const [reportLayout,setReportLayout]=useState<ReportLayout>(defaultReportLayout);
   const [assets,setAssets]=useState<Asset[]>([]);
   const [selected,setSelected]=useState('');
   const [history, setHistory] = useState<History>({
@@ -292,6 +295,7 @@ function App() {
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
         <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}/>
         <LegacySettingsMigration disabled={busy} beginContextReview={beginContextReview}
+          beginReportLayoutReview={expected=>reportLayoutDraft.beginReview(expected,setReportLayout)}
           onPreferencesApplied={async (revision, startup)=>{
           if (startup !== undefined) setLegacyStartup({revision, value:startup});
           await refresh(false);
@@ -435,7 +439,8 @@ function App() {
           </>}
         </div>
       </section>
-      <WordReportPane asset={asset} scene={scene}/>
+      <WordReportPane asset={asset} scene={scene} layout={reportLayout}
+        onLayoutChange={value=>reportLayoutDraft.replace(value,setReportLayout)} onQueueDraft={reportLayoutDraft.invalidate}/>
     </main>
     <footer role="status">{status}</footer>
   </>;

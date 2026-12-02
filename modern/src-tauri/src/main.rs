@@ -471,6 +471,7 @@ fn main() {
             legacy_settings::preview_legacy_settings,
             legacy_settings::apply_legacy_preferences,
             legacy_settings::review_legacy_capture_context,
+            legacy_settings::review_legacy_report_layout,
             legacy_settings::save_legacy_capture_profile,
             legacy_settings::preview_legacy_rollback,
             legacy_settings::rollback_legacy_preferences,
