@@ -284,7 +284,7 @@ function App() {
     setStatus(output ? '已导出 PNG。'+output.width+' × '+output.height+'，'+output.bytes+' 字节。' : '已取消导出。');
   });
 
-  return <>
+  return <div className="workbench-shell">
     <WorkbenchTitlebar busy={busy} onRefresh={()=>void run(async()=>{
       await refresh(true);
       setStatus('显示器已刷新。');
@@ -463,7 +463,7 @@ function App() {
         onLayoutChange={value=>reportLayoutDraft.replace(value,setReportLayout)} onQueueDraft={reportLayoutDraft.invalidate}/>
     </main>
     <footer role="status">{status}</footer>
-  </>;
+  </div>;
 }
 
 const root=document.getElementById('app');
