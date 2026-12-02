@@ -437,6 +437,72 @@ mod stage_tests {
     use super::*;
 
     #[test]
+    fn private_stage_protects_acl_and_preserves_unknown_recovery_files() {
+        use windows_sys::Win32::Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            GetSecurityDescriptorControl, SE_DACL_PROTECTED,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temp.path(), false).unwrap();
+        let name = OsStr::new("protected-stage");
+        let stage = parent.create_private_report_stage(name).unwrap();
+        let inspector = open_native(
+            Some(&parent.handle),
+            &units(name).unwrap(),
+            READ_CONTROL,
+            NORMAL_SHARE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        )
+        .unwrap();
+        let mut dacl = null_mut();
+        let mut descriptor = null_mut();
+        assert_eq!(
+            unsafe {
+                GetSecurityInfo(
+                    inspector.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut dacl,
+                    null_mut(),
+                    &mut descriptor,
+                )
+            },
+            0
+        );
+        let descriptor = Allocated(descriptor);
+        let mut control = 0;
+        let mut revision = 0;
+        assert_ne!(
+            unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) },
+            0
+        );
+        assert_ne!(control & SE_DACL_PROTECTED, 0);
+        assert!(!dacl.is_null());
+        assert_eq!(unsafe { (*dacl).AceCount }, 2);
+        drop(inspector);
+
+        let evidence = OsStr::new("retain.tmp");
+        stage.publish(evidence, b"synthetic recovery").unwrap();
+        let _ = stage.discard_private_report_stage();
+        assert_eq!(
+            std::fs::read(temp.path().join(name).join(evidence)).unwrap(),
+            b"synthetic recovery"
+        );
+
+        let empty = OsStr::new("empty-stage");
+        parent
+            .create_private_report_stage(empty)
+            .unwrap()
+            .discard_private_report_stage()
+            .unwrap();
+        assert!(!temp.path().join(empty).exists());
+    }
+
+    #[test]
     fn private_stage_cleanup_refuses_replaced_empty_name() {
         let temp = tempfile::tempdir().unwrap();
         let parent = Directory::open(temp.path(), false).unwrap();
