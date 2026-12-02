@@ -34,7 +34,7 @@ fn named_png_bmp_and_jpeg_have_the_selected_format_and_preserve_originals() {
             .export_original(&asset.id, &asset.sha256, format, &path)
             .unwrap();
         let bytes = fs::read(&path).unwrap();
-        assert_eq!(receipt.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(receipt.sha256, digest_hex(&bytes));
         assert_eq!(receipt.bytes, bytes.len() as u64);
         assert_eq!((receipt.width, receipt.height), (16, 16));
         assert_eq!(image_codec::guess_format(&bytes).unwrap(), codec);
@@ -120,7 +120,14 @@ fn concurrent_explicit_exports_to_one_name_have_one_winner() {
         assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
         let winner = results.into_iter().find_map(Result::ok).unwrap();
         let bytes = fs::read(&output).unwrap();
-        assert_eq!(winner.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(winner.sha256, digest_hex(&bytes));
     });
     assert_eq!(workspace.list_assets().unwrap(), [asset]);
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
