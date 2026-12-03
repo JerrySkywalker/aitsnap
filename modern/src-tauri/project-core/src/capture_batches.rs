@@ -160,6 +160,10 @@ impl CaptureBatchReceipt {
         &self.intent.id
     }
 
+    pub fn requested_at_unix_ms(&self) -> u64 {
+        self.intent.requested_at_unix_ms
+    }
+
     fn record(self, outcome: Outcome) -> Result<(), ProjectError> {
         validate_outcome(&self.intent, &outcome)?;
         self.directory.publish_json(

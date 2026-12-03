@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { reportLayoutLabels, type ReportLayout } from './reportLayoutDraft';
 import type { LegacySettingsSource } from './LegacySettingsMigration';
 
@@ -60,9 +61,20 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
   const refresh=async()=>{setReports(await invoke<Report[]>('report_list',{includeArchived}));};
   useEffect(()=>{
     let live=true;
-    void invoke<Report[]>('report_list',{includeArchived}).then(rows=>{if(live)setReports(rows);})
-      .catch(error=>{if(live)setStatus(errorMessage(error));});
-    return ()=>{live=false;};
+    let refreshId=0;
+    const load=()=>{
+      const request=++refreshId;
+      void invoke<Report[]>('report_list',{includeArchived})
+        .then(rows=>{if(live&&request===refreshId)setReports(rows);})
+        .catch(error=>{if(live&&request===refreshId)setStatus(errorMessage(error));});
+    };
+    const listener=getCurrentWebviewWindow().listen<string>('aitsnap-capture-daily-report',({payload})=>{
+      if(!live)return;
+      setStatus(payload);
+      load();
+    });
+    void listener.then(load,load);
+    return ()=>{live=false;void listener.then(unlisten=>unlisten(),()=>{});};
   },[includeArchived]);
   const add=(source:Source,label:string)=>{
     const id=nextId.current++;

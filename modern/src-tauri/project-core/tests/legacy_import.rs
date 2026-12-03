@@ -1045,3 +1045,60 @@ fn compatible_legacy_scene_becomes_editable_with_original_bindings() {
     fs::write(&archived, original_scene).unwrap();
     assert!(inspect(&destination).is_ok());
 }
+
+#[test]
+fn new_capture_daily_rejects_reordered_originals_and_keeps_dates_separate() {
+    use aitsnap_project_core::word::{ReportInput, ReportLayout, ReportMode};
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = Workspace::open(fixture.path()).unwrap();
+    let first = workspace
+        .ingest_rgba(1, 1, &[1, 2, 3, 255], "first capture")
+        .unwrap();
+    let next = workspace
+        .ingest_rgba(1, 1, &[4, 5, 6, 255], "next capture")
+        .unwrap();
+    let queue = workspace.report_queue().unwrap();
+    let item = |id: &str| ReportInput::Original {
+        asset_id: id.to_owned(),
+        caption: String::new(),
+    };
+    let day = "2024-01-01";
+    let name = "AITSnap-20240101-120102000.docx";
+    let planned = queue
+        .plan_capture_daily(&[&first, &next], day, name)
+        .unwrap();
+    assert_eq!(planned.path(), fixture.path().join(name));
+    assert_eq!(planned.mode(), ReportMode::Create);
+    assert!(
+        queue
+            .plan_capture_daily(&[&first, &first], day, name)
+            .is_err()
+    );
+    assert!(
+        queue
+            .enqueue_capture_daily(
+                &[item(&next.id), item(&first.id)],
+                &planned,
+                ReportLayout::Inline,
+                "",
+            )
+            .is_err()
+    );
+    assert!(queue.list().unwrap().is_empty());
+    let queued = queue
+        .enqueue_capture_daily(
+            &[item(&first.id), item(&next.id)],
+            &planned,
+            ReportLayout::Inline,
+            "",
+        )
+        .unwrap();
+    assert_eq!(queued.items.len(), 2);
+    assert!(!queued.target.exists());
+    assert!(queue.plan_capture_daily(&[&next], day, name).is_err());
+    let tomorrow = queue
+        .plan_capture_daily(&[&next], "2024-01-02", "AITSnap-20240102-120102000.docx")
+        .unwrap();
+    assert_ne!(tomorrow.path(), queued.target);
+    assert_eq!(tomorrow.day(), "2024-01-02");
+}

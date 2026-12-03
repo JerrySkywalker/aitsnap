@@ -3,20 +3,19 @@
 use super::*;
 use crate::legacy::{LegacyOriginalBatchDate, valid_legacy_report_name};
 
-/// An exact legacy target shown to the operator. The host must make a new
-/// plan after consent, then queue against the same file and directory identity.
+/// Exact originals and target reviewed before a newly captured report is queued.
+/// Neither planning nor enqueueing grants permission to start Word.
 #[derive(Debug, PartialEq, Eq)]
-pub struct LegacyDailyPlan {
+pub struct CaptureDailyPlan {
     day: String,
-    asset_id: String,
-    asset_sha256: String,
+    originals: Vec<DailyOriginal>,
     path: PathBuf,
     mode: ReportMode,
     binding: ReportBinding,
     original_sha256: Option<String>,
 }
 
-impl LegacyDailyPlan {
+impl CaptureDailyPlan {
     pub fn day(&self) -> &str {
         &self.day
     }
@@ -30,6 +29,24 @@ impl LegacyDailyPlan {
     }
 }
 
+/// A scoped plan derived from the explicitly selected archived original.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LegacyDailyPlan(CaptureDailyPlan);
+
+impl LegacyDailyPlan {
+    pub fn day(&self) -> &str {
+        self.0.day()
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    pub fn mode(&self) -> ReportMode {
+        self.0.mode()
+    }
+}
+
 impl ReportQueue {
     pub fn plan_legacy_daily(
         &self,
@@ -39,20 +56,88 @@ impl ReportQueue {
         day: &str,
         suggested: &str,
     ) -> Result<LegacyDailyPlan, ProjectError> {
-        check_daily_date(day)?;
-        if !valid_legacy_report_name(suggested, day) || suggested.split('-').count() != 3 {
-            return Err(ProjectError::Invalid("invalid first legacy report name"));
-        }
         let (root, archived_basename) = self.workspace.selected_legacy_capture_root(
             asset_id,
             selected_manifest,
             expected,
             day,
         )?;
+        self.plan_scoped_daily(
+            &root,
+            day,
+            suggested,
+            archived_basename,
+            vec![DailyOriginal {
+                id: asset_id.to_owned(),
+                sha256: expected.asset_sha256.clone(),
+            }],
+        )
+        .map(LegacyDailyPlan)
+    }
+
+    /// The open workspace is the capture root for new Modern originals.
+    /// Archived paths never nominate targets for new captures.
+    pub fn plan_capture_daily(
+        &self,
+        originals: &[&Asset],
+        day: &str,
+        suggested: &str,
+    ) -> Result<CaptureDailyPlan, ProjectError> {
+        if !(1..=MAX_REPORT_ITEMS).contains(&originals.len()) {
+            return Err(ProjectError::Invalid(
+                "choose between 1 and 16 saved capture originals",
+            ));
+        }
+        let mut seen = HashSet::new();
+        let mut approved = Vec::with_capacity(originals.len());
+        for asset in originals {
+            validate_id(&asset.id)?;
+            validate_id(&asset.sha256)?;
+            if !seen.insert(&asset.id) {
+                return Err(ProjectError::Conflict(
+                    "capture report repeats one original",
+                ));
+            }
+            approved.push(DailyOriginal {
+                id: asset.id.clone(),
+                sha256: asset.sha256.clone(),
+            });
+        }
+        self.plan_scoped_daily(&self.workspace.root, day, suggested, None, approved)
+    }
+
+    fn plan_scoped_daily(
+        &self,
+        root: &storage::Directory,
+        day: &str,
+        suggested: &str,
+        archived_basename: Option<String>,
+        originals: Vec<DailyOriginal>,
+    ) -> Result<CaptureDailyPlan, ProjectError> {
+        check_daily_date(day)?;
+        if !valid_legacy_report_name(suggested, day) || suggested.split('-').count() != 3 {
+            return Err(ProjectError::Invalid("invalid first daily report name"));
+        }
         let root_identity = root.local_identity()?;
         let _guard = self.lock()?;
-        let journal =
-            self.daily_target_unlocked(&self.list_unlocked()?, day, Some(root_identity), None)?;
+        let entries = self.list_unlocked()?;
+        if entries.iter().any(|entry| {
+            entry.job.daily_date.as_deref() == Some(day)
+                && entry
+                    .job
+                    .daily_capture_root
+                    .is_some_and(|id| id != root_identity)
+                && entry
+                    .job
+                    .target
+                    .parent()
+                    .is_some_and(|parent| storage::same_local_path(parent, root.path()))
+        }) {
+            return Err(ProjectError::Conflict(
+                "the daily capture directory was replaced",
+            ));
+        }
+        let journal = self.daily_target_unlocked(&entries, day, Some(root_identity), None)?;
         let (path, mode) = if let Some(previous) = &journal {
             (previous.first.target.clone(), previous.mode)
         } else if let Some(basename) = archived_basename {
@@ -63,7 +148,7 @@ impl ReportQueue {
             }
             (root.path().join(basename), ReportMode::Append)
         } else {
-            (first_available(&root, suggested)?, ReportMode::Create)
+            (first_available(root, suggested)?, ReportMode::Create)
         };
 
         let selected = storage::checked_destination(&path, "docx")?;
@@ -75,10 +160,9 @@ impl ReportQueue {
         if let Some(journal) = &journal {
             verify_daily_predecessor(journal, original_sha256.as_deref())?;
         }
-        Ok(LegacyDailyPlan {
+        Ok(CaptureDailyPlan {
             day: day.to_owned(),
-            asset_id: asset_id.to_owned(),
-            asset_sha256: expected.asset_sha256.clone(),
+            originals,
             path,
             mode,
             binding,
@@ -93,12 +177,16 @@ impl ReportQueue {
         layout: ReportLayout,
         heading: &str,
     ) -> Result<ReportJob, ProjectError> {
-        if !matches!(items, [ReportInput::Original { asset_id, .. }] if *asset_id == target.asset_id)
-        {
-            return Err(ProjectError::Conflict(
-                "approved daily report original changed",
-            ));
-        }
+        self.enqueue_capture_daily(items, &target.0, layout, heading)
+    }
+
+    pub fn enqueue_capture_daily(
+        &self,
+        items: &[ReportInput],
+        target: &CaptureDailyPlan,
+        layout: ReportLayout,
+        heading: &str,
+    ) -> Result<ReportJob, ProjectError> {
         self.enqueue_selected(
             items,
             &target.path,
@@ -108,9 +196,10 @@ impl ReportQueue {
             Some(DailyChoice {
                 date: DailyReportDate {
                     day: &target.day,
-                    original_sha256: Some(&target.asset_sha256),
+                    original_sha256: None,
                 },
                 capture_root: Some(target.binding.directory),
+                approved_originals: Some(&target.originals),
                 approved_target: Some((&target.binding, target.original_sha256.as_deref())),
             }),
         )
@@ -120,7 +209,7 @@ impl ReportQueue {
 fn first_available(root: &storage::Directory, suggested: &str) -> Result<PathBuf, ProjectError> {
     let stem = suggested
         .strip_suffix(".docx")
-        .ok_or(ProjectError::Invalid("invalid legacy report filename"))?;
+        .ok_or(ProjectError::Invalid("invalid daily report filename"))?;
     if !root.exists(OsStr::new(suggested))? {
         return Ok(root.path().join(suggested));
     }

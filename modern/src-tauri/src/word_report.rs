@@ -8,13 +8,13 @@ use crate::{
     word_worker::{self, ImageProof, Operation, Outcome, Request},
 };
 use aitsnap_project_core::{
-    ProjectError,
+    Asset, ProjectError,
     legacy::{LegacyOriginalBatchDate, LegacySettingsSource},
     word::{
-        DailyReportDate, PreparedImage, PreparedReport, ReportInput, ReportJob, ReportLayout,
-        ReportMode, ReportPublicationOutcome, ReportQueue, ReportScratch, ReportState,
-        ReportStatus, WordAdapter, WordCommit, WordMutationFailure, WordPreflightFailure,
-        report_digest,
+        CaptureDailyPlan, DailyReportDate, PreparedImage, PreparedReport, ReportInput, ReportJob,
+        ReportLayout, ReportMode, ReportPublicationOutcome, ReportQueue, ReportScratch,
+        ReportState, ReportStatus, WordAdapter, WordCommit, WordMutationFailure,
+        WordPreflightFailure, report_digest,
     },
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
@@ -22,19 +22,21 @@ use serde::Serialize;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, WebviewWindow};
 use windows_sys::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
     System::{
         SystemInformation::GetLocalTime,
         Time::{
-            DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
-            SystemTimeToTzSpecificLocalTimeEx,
+            DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation,
+            SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
         },
     },
 };
+
+const CAPTURE_DAILY_EVENT: &str = "aitsnap-capture-daily-report";
 
 const WORD_PREFLIGHT: Duration = Duration::from_secs(20);
 const WORD_SAVE: Duration = Duration::from_secs(90);
@@ -294,19 +296,139 @@ fn archived_report_date(app: &AppHandle, inputs: &[ReportInput]) -> UiResult<Arc
         .ok_or("所选原图缺少可核对的旧批次日期。")?;
     let utc = archived_utc_time(&source.created_at_utc)
         .ok_or("旧批次时间不是可核对的 UTC 日期和时间。")?;
+    let local = report_local_time(utc)?;
+    Ok(ArchivedReportDate {
+        source,
+        local_day: report_day(local),
+        filename: legacy_report_name(local),
+    })
+}
+
+fn report_day(local: SYSTEMTIME) -> String {
+    format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay)
+}
+
+fn report_local_time(utc: SYSTEMTIME) -> UiResult<SYSTEMTIME> {
     let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
     let mut local = SYSTEMTIME::default();
     if unsafe { GetDynamicTimeZoneInformation(&mut zone) } == u32::MAX
         || unsafe { SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) } == 0
         || local.wYear > 9999
     {
-        return Err("无法将旧批次时间转换为本机日期。".into());
+        return Err("无法将截图时间转换为本机日期。".into());
     }
-    Ok(ArchivedReportDate {
-        source,
-        local_day: format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay),
-        filename: legacy_report_name(local),
-    })
+    Ok(local)
+}
+
+fn systemtime_from_unix_millis(millis: u64) -> UiResult<SYSTEMTIME> {
+    const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    let ticks = millis
+        .checked_mul(10_000)
+        .and_then(|value| value.checked_add(FILETIME_UNIX_EPOCH))
+        .ok_or("截图时间超出可核验范围。")?;
+    let raw = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    if unsafe { FileTimeToSystemTime(&raw, &mut utc) } == 0 || utc.wYear > 9999 {
+        return Err("截图时间超出可核验范围。".into());
+    }
+    Ok(utc)
+}
+
+pub(crate) fn capture_report_time() -> Option<u64> {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+    )
+    .ok()
+}
+
+fn enqueue_confirmed_capture_report(
+    queue: &ReportQueue,
+    originals: &[&Asset],
+    utc: SYSTEMTIME,
+    report_enabled: impl Fn() -> bool,
+    confirm_target: impl FnOnce(&CaptureDailyPlan) -> bool,
+) -> UiResult<Option<ReportJob>> {
+    if !report_enabled() {
+        return Ok(None);
+    }
+    let plan = || {
+        let local = report_local_time(utc)?;
+        queue
+            .plan_capture_daily(originals, &report_day(local), &legacy_report_name(local))
+            .map_err(|error| error.to_string())
+    };
+    let approved = plan()?;
+    if !confirm_target(&approved) || !report_enabled() {
+        return Ok(None);
+    }
+    if plan()? != approved {
+        return Err("截图日期或日报目标已更改。请重新核对。".into());
+    }
+    let items = originals
+        .iter()
+        .map(|asset| ReportInput::Original {
+            asset_id: asset.id.clone(),
+            caption: asset.context.clone(),
+        })
+        .collect::<Vec<_>>();
+    queue
+        .enqueue_capture_daily(&items, &approved, ReportLayout::Inline, "")
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn offer_daily_after_capture(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    originals: &[&Asset],
+    captured_at: Option<u64>,
+) {
+    let report_enabled = || crate::chrome::offer_daily_report(app);
+    if window.label() != "main" || !report_enabled() {
+        return;
+    }
+    let result = (|| {
+        let captured_at = captured_at.ok_or("缺少可核对的截图时间。")?;
+        let utc = systemtime_from_unix_millis(captured_at)?;
+        let queue = queue(app)?;
+        enqueue_confirmed_capture_report(&queue, originals, utc, report_enabled, |plan| {
+            let action = match plan.mode() {
+                ReportMode::Create => "创建",
+                ReportMode::Append => "追加",
+            };
+            confirm(
+                window,
+                "确认本次截图日报",
+                format!(
+                    "本地截图日期：{}\n{} 张原图 · {}到：{}\n确认只排队。执行 Word 需另行确认。",
+                    plan.day(),
+                    originals.len(),
+                    action,
+                    plan.path().display(),
+                ),
+            )
+        })
+    })();
+    let notice = match result {
+        Ok(Some(job)) => format!("本次截图已排入日报：{}。", file_label(&job.target)),
+        Ok(None) => "已取消本次截图的日报排队。".to_owned(),
+        Err(error) => format!("原图已保存。未排入日报：{error}"),
+    };
+    publish_capture_daily_notice(app, notice);
+}
+
+pub(crate) fn publish_capture_daily_notice(app: &AppHandle, message: String) {
+    let _ = app.emit_to(
+        EventTarget::webview_window("main"),
+        CAPTURE_DAILY_EVENT,
+        message,
+    );
 }
 
 fn verify_legacy_automatic_name(app: &AppHandle, source: &LegacySettingsSource) -> UiResult<()> {
@@ -779,6 +901,98 @@ mod tests {
         let name = legacy_report_name(local);
         assert_eq!(name, "AITSnap-20260102-030405006.docx");
         assert_eq!(Path::new(&name).file_name(), Some(OsStr::new(&name)));
+    }
+
+    #[test]
+    fn fresh_capture_automatic_route_respects_saved_opt_in_consent_and_recheck() {
+        use std::{cell::Cell, fs};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = aitsnap_project_core::Workspace::open(fixture.path()).unwrap();
+        let first = workspace
+            .ingest_rgba(1, 1, &[1, 2, 3, 255], "first capture")
+            .unwrap();
+        let second = workspace
+            .ingest_rgba(1, 1, &[3, 2, 1, 255], "second capture")
+            .unwrap();
+        let originals = [&first, &second];
+        let queue = workspace.report_queue().unwrap();
+        let utc = systemtime_from_unix_millis(1_704_067_200_005).unwrap();
+        assert_eq!(
+            (utc.wYear, utc.wMonth, utc.wDay, utc.wMilliseconds),
+            (2024, 1, 1, 5)
+        );
+
+        let enabled = Cell::new(false);
+        let checked = || enabled.get();
+        assert!(
+            enqueue_confirmed_capture_report(&queue, &originals, utc, checked, |_| {
+                panic!("disabled captures must not ask for report confirmation");
+            })
+            .unwrap()
+            .is_none()
+        );
+        enabled.set(true);
+        assert!(
+            enqueue_confirmed_capture_report(&queue, &originals, utc, checked, |_| false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            enqueue_confirmed_capture_report(&queue, &originals, utc, checked, |_| {
+                enabled.set(false);
+                true
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert!(queue.list().unwrap().is_empty());
+
+        enabled.set(true);
+        let local = report_local_time(utc).unwrap();
+        let name = legacy_report_name(local);
+        let old_file = fixture.path().join(&name);
+        let race_file = fixture.path().join(name.replace(".docx", "-1.docx"));
+        fs::write(&old_file, b"existing document").unwrap();
+        let rejected = enqueue_confirmed_capture_report(&queue, &originals, utc, checked, |plan| {
+            assert_eq!(plan.path(), race_file);
+            fs::write(plan.path(), b"competing document after prompt").unwrap();
+            true
+        });
+        assert!(rejected.is_err());
+        assert!(queue.list().unwrap().is_empty());
+        assert_eq!(
+            fs::read(&race_file).unwrap(),
+            b"competing document after prompt"
+        );
+
+        let accepted = enqueue_confirmed_capture_report(&queue, &originals, utc, checked, |plan| {
+            assert_eq!(plan.mode(), ReportMode::Create);
+            assert_eq!(
+                plan.path(),
+                fixture.path().join(name.replace(".docx", "-2.docx"))
+            );
+            true
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            accepted.daily_date.as_deref(),
+            Some(report_day(local).as_str())
+        );
+        assert!(accepted.daily_capture_root.is_some());
+        assert_eq!(
+            accepted.items[0].asset_id.as_deref(),
+            Some(first.id.as_str())
+        );
+        assert_eq!(
+            accepted.items[1].asset_id.as_deref(),
+            Some(second.id.as_str())
+        );
+        assert!(!accepted.target.exists());
+        assert_eq!(queue.list().unwrap().len(), 1);
+        assert_eq!(fs::read(&old_file).unwrap(), b"existing document");
+        assert!(systemtime_from_unix_millis(u64::MAX).is_err());
     }
 
     #[test]

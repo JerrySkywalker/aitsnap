@@ -140,6 +140,8 @@ async fn capture_selected(
         return Err("上下文最多为 256 个字符。".into());
     }
     background(move || {
+        #[cfg(windows)]
+        let offer_daily = chrome::offer_daily_report(&app);
         let state = app.state::<Project>();
         let _scope = state
             .capture
@@ -172,6 +174,8 @@ async fn capture_selected(
         if !accepted {
             return Ok(None);
         }
+        #[cfg(windows)]
+        let captured_at = offer_daily.then(word_report::capture_report_time).flatten();
         let frame = with_hidden_workbench(&window, || {
             capture_rect_checked(rect, &selected_layout).map_err(|error| error.to_string())
         })?;
@@ -183,6 +187,10 @@ async fn capture_selected(
             id: asset.id.clone(),
             frame: Arc::new(frame),
         });
+        #[cfg(windows)]
+        if offer_daily {
+            word_report::offer_daily_after_capture(&app, &window, &[&asset], captured_at);
+        }
         Ok(Some(asset))
     })
     .await

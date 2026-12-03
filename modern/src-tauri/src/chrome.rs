@@ -171,6 +171,8 @@ pub struct Preferences {
     profile_shortcuts: ProfileShortcuts,
     start_in_tray: bool,
     minimize_to_tray: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    offer_daily_report: bool,
     #[serde(skip_serializing_if = "default_preview_rate")]
     preview_fps: u8,
     #[serde(skip_serializing_if = "LegacyPreferenceSources::is_empty")]
@@ -191,6 +193,7 @@ impl Default for Preferences {
             profile_shortcuts: ProfileShortcuts::default(),
             start_in_tray: false,
             minimize_to_tray: false,
+            offer_daily_report: false,
             preview_fps: 2,
             legacy_sources: LegacyPreferenceSources::default(),
             legacy_rollback: None,
@@ -625,6 +628,17 @@ impl Chrome {
             notice: runtime.notice.clone(),
         }
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn offer_daily_report(app: &AppHandle) -> bool {
+    app.try_state::<Chrome>().is_some_and(|state| {
+        state.runtime.try_lock().is_ok_and(|runtime| {
+            !runtime.closing
+                && runtime.load_error.is_none()
+                && runtime.preferences.offer_daily_report
+        })
+    })
 }
 
 fn changed(app: &AppHandle) {
@@ -1391,6 +1405,39 @@ mod tests {
         let chords = settings.normalize().unwrap();
         assert!(chords[2].is_some());
         assert!(chords[3..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn automatic_daily_report_is_off_for_old_preferences_and_reopens_after_explicit_save() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(temporary.path()).unwrap();
+        let defaults = Runtime::load(&workspace).preferences;
+        assert!(!defaults.offer_daily_report);
+        assert!(
+            !serde_json::to_value(&defaults)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("offerDailyReport")
+        );
+        let enabled = Preferences {
+            offer_daily_report: true,
+            ..defaults
+        };
+        let revision = workspace
+            .save_capture_control_preferences(0, &enabled)
+            .unwrap();
+        let reopened = Runtime::load(&workspace);
+        assert!(reopened.preferences.offer_daily_report);
+        assert_eq!(reopened.revision, revision);
+        let cleared = Preferences {
+            offer_daily_report: false,
+            ..reopened.preferences
+        };
+        workspace
+            .save_capture_control_preferences(revision, &cleared)
+            .unwrap();
+        assert!(!Runtime::load(&workspace).preferences.offer_daily_report);
     }
 
     #[test]

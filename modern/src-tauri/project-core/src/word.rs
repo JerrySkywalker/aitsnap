@@ -19,7 +19,7 @@ use std::{
 #[cfg(all(windows, feature = "legacy-import"))]
 mod legacy_daily;
 #[cfg(all(windows, feature = "legacy-import"))]
-pub use legacy_daily::LegacyDailyPlan;
+pub use legacy_daily::{CaptureDailyPlan, LegacyDailyPlan};
 
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
@@ -64,10 +64,17 @@ pub struct DailyReportDate<'a> {
     pub original_sha256: Option<&'a str>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DailyOriginal {
+    id: String,
+    sha256: String,
+}
+
 #[derive(Clone, Copy)]
 struct DailyChoice<'a> {
     date: DailyReportDate<'a>,
     capture_root: Option<[u64; 3]>,
+    approved_originals: Option<&'a [DailyOriginal]>,
     #[cfg(windows)]
     approved_target: Option<(&'a ReportBinding, Option<&'a str>)>,
 }
@@ -431,6 +438,7 @@ impl ReportQueue {
             Some(DailyChoice {
                 date,
                 capture_root: None,
+                approved_originals: None,
                 #[cfg(windows)]
                 approved_target: None,
             }),
@@ -533,24 +541,40 @@ impl ReportQueue {
                 "choose between 1 and 16 Word report images",
             ));
         }
+        let approved_originals = daily.and_then(|choice| choice.approved_originals);
+        if let Some(approved) = approved_originals
+            && (input.len() != approved.len()
+                || !input.iter().zip(approved).all(|(item, proof)| {
+                    matches!(item, ReportInput::Original { asset_id, .. } if *asset_id == proof.id)
+                }))
+        {
+            return Err(ProjectError::Conflict("approved daily report original order changed"));
+        }
+
         let _guard = self.lock()?;
         let selected = storage::checked_destination(target, "docx")?;
         let route = if let Some(date) = daily_date {
             let entries = self.list_unlocked()?;
-            if capture_root.is_some()
-                && let [ReportInput::Original { asset_id, .. }] = input
+            if let Some(approved) = approved_originals
                 && entries.iter().any(|entry| {
                     entry.job.daily_date.as_deref() == Some(date)
                         && entry.job.daily_capture_root == capture_root
-                        && entry.job.asset_id == *asset_id
                         && !matches!(
                             entry.state,
                             ReportState::Cancelled | ReportState::RolledBack | ReportState::NoWrite
                         )
+                        && approved.iter().any(|proof| {
+                            entry.job.asset_id == proof.id
+                                || entry
+                                    .job
+                                    .items
+                                    .iter()
+                                    .any(|item| item.asset_id.as_ref() == Some(&proof.id))
+                        })
                 })
             {
                 return Err(ProjectError::Conflict(
-                    "the original already has a report on this route",
+                    "an original already has a report on this route",
                 ));
             }
             self.daily_target_unlocked(&entries, date, capture_root, None)?
@@ -593,8 +617,13 @@ impl ReportQueue {
                 ReportInput::Original { asset_id, caption } => {
                     check_context(caption)?;
                     let (asset, png) = self.workspace.read_original(asset_id)?;
-                    if original_sha256.is_some_and(|digest| digest != asset.sha256) {
-                        return Err(ProjectError::Conflict("archived report original changed"));
+                    if original_sha256.is_some_and(|digest| digest != asset.sha256)
+                        || approved_originals
+                            .is_some_and(|proofs| proofs[index].sha256 != asset.sha256)
+                    {
+                        return Err(ProjectError::Conflict(
+                            "approved daily report original changed",
+                        ));
                     }
                     (
                         ReportItem {

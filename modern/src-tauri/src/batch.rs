@@ -139,6 +139,8 @@ fn capture_batch_inner(
     request: BatchRequest,
     still_authorized: impl Fn() -> bool,
 ) -> UiResult<Option<BatchResult>> {
+    #[cfg(windows)]
+    let offer_daily = request.route.saves() && crate::chrome::offer_daily_report(app);
     if request.regions.is_empty()
         || request.regions.len() > MAX_BATCH_REGIONS
         || request.context.chars().count() > 256
@@ -320,10 +322,32 @@ fn capture_batch_inner(
         lineage.push(trace);
         outcomes.push(outcome);
     }
+    #[cfg(windows)]
+    let captured_at = receipt.requested_at_unix_ms();
     let receipt_error = receipt
         .complete(capture_duration_ms, lineage)
         .err()
         .map(|error| error.to_string());
+    #[cfg(windows)]
+    if offer_daily {
+        let originals = outcomes
+            .iter()
+            .filter_map(|result| result.asset.as_ref())
+            .collect::<Vec<_>>();
+        if receipt_error.is_none() && originals.len() == outcomes.len() {
+            crate::word_report::offer_daily_after_capture(
+                app,
+                window,
+                &originals,
+                Some(captured_at),
+            );
+        } else {
+            crate::word_report::publish_capture_daily_notice(
+                app,
+                "未排入日报。请核对未保存的原图或未完成的批次记录。".into(),
+            );
+        }
+    }
     Ok(Some(BatchResult {
         batch_id,
         receipt_error,

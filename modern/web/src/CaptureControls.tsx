@@ -15,6 +15,7 @@ type Preferences = {
   profileShortcuts?:Partial<Record<ProfileShortcutKey, ProfileShortcutGroup>>;
   startInTray:boolean;
   minimizeToTray:boolean;
+  offerDailyReport?:boolean;
 };
 type Registration =
   | {state:'active'|'paused'|'disabled'}
@@ -281,6 +282,9 @@ export function CaptureControls({disabled, onSelection, legacyStartup, layoutEpo
         onChange={event => setDraft({...draft,startInTray:event.target.checked})}/>启动时进入通知区域</label>
       <label className="check"><input type="checkbox" checked={draft.minimizeToTray} disabled={busy||!!controls.loadError}
         onChange={event => setDraft({...draft,minimizeToTray:event.target.checked})}/>最小化时进入通知区域</label>
+      <label className="check"><input type="checkbox" checked={draft.offerDailyReport??false}
+        disabled={busy||!!controls.loadError}
+        onChange={event => setDraft({...draft,offerDailyReport:event.target.checked})}/>保存原图后建议加入工作区日报</label>
       {!controls.trayAvailable && <p role="status">通知区域不可用。工作台可从任务栏打开。</p>}
       <div className="actions">
         <button type="button" disabled={busy||!!controls.loadError}

@@ -43,3 +43,11 @@ For verified Qt captures, enable the archived batch date with one imported origi
 旧版自动日报需要单张已核验的归档原图。勾选旧批次日期，选择“核对截图根目录并使用旧版自动日报”，再在原生对话框中选取导入时的旧批次清单。应用核验清单和原文件，使用本地截图日期及已选截图根目录的真实身份。v1 索引只提供同一目录内的文件名。该流程支持 Unicode 目录，旧 Unicode 哈希键仍作为归档元数据。当天没有绑定目标时，按截图时间和数字后缀建议首个未占用的文件名。请在原生对话框中确认完整路径和创建或追加方式。确认只加入队列，执行时仍要再次选择并确认同一文件。
 
 Scoped jobs add a directory binding to the Modern queue journal. A preview version that predates this binding may refuse the new records. Keep a separate workspace copy before returning to an older preview. The legacy files and the imported index are left unchanged.
+
+### 日报建议随已保存截图启动
+
+在“热键和托盘”中勾选“保存原图后建议加入工作区日报”，再保存设置。单区及多区采集成功后，Modern 以当前工作区作为可信截图根，按截图当时的 Windows 本地日期建议每日 DOCX。首次目标使用截图时间和最小未占用编号。同一天若已有未结报告，需先处理该报告，已保存的截图仍可用于手动报告。复制而未保存的截图、没有完整留存的多区采集不会自动入队。
+
+确认时可核对完整路径、原图数量和创建或追加。取消不会入队，候选路径或内容在确认期间变化时需重新核对。Word 仍通过原有队列入口预检，执行时另行选择并确认同一目标。
+
+Under **Hotkeys and tray**, save the option to offer a workspace daily report after saving originals. The open workspace is the capture root. Modern calculates the local day from the capture time and suggests the first unused legacy-style name for that day, or the existing route after earlier jobs settle. It offers one confirmation for the complete set of saved originals. Copy-only and incomplete batches do not queue. The confirmation shows the exact path and create or append mode. Report execution remains a separate step with its own selection and confirmation.
