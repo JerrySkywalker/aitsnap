@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import './modern.css';
 import { installAppearance, themePreference } from './appearance';
 import { WordReportPane } from './WordReportPane';
@@ -214,6 +215,19 @@ function App() {
   },[]);
   useEffect(() => { void refresh(true).then(()=>setStatus('本机工作区已就绪。')).catch(error=>setStatus(message(error))); }, [refresh]);
   useEffect(() => {
+    let live = true;
+    const listener = getCurrentWebviewWindow().listen<string>('aitsnap-shortcut-capture-result', ({payload}) => {
+      if (!live) return;
+      setStatus(payload);
+      void refresh(false).catch(error => { if (live) setStatus(message(error)); });
+    });
+    void listener.catch(() => {});
+    return () => {
+      live = false;
+      void listener.then(unlisten => unlisten(), () => {});
+    };
+  },[refresh]);
+  useEffect(() => {
     let live=true;
     void invoke<SceneRevision[]>('scene_history').then(history => {
       if(live) setRevisions(history);
@@ -307,7 +321,8 @@ function App() {
           onClick={capture}>截取所选区域</button>
         <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
-        <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}/>
+        <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}
+          layoutEpoch={options.layoutEpoch}/>
         <label className="appearance-choice">界面主题<select value={preferredTheme} onChange={event => {
           try {
             appearance.select(themePreference(event.target.value));

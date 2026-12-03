@@ -2,7 +2,7 @@
 
 use crate::{Project, UiResult, background, hotkey};
 use aitsnap_project_core::{
-    CaptureControlPreferenceSnapshot, Workspace, is_capture_profile_id,
+    CaptureBatchRoute as Route, CaptureControlPreferenceSnapshot, Workspace, is_capture_profile_id,
     legacy::LegacySettingsSource,
 };
 use serde::{Deserialize, Serialize};
@@ -28,13 +28,7 @@ const SLOTS: hotkey::Slots<&str> = [
     "保存并复制备用热键",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Route {
-    Save,
-    Copy,
-    SaveAndCopy,
-}
+const SHORTCUT_CAPTURE_EVENT: &str = "aitsnap-shortcut-capture-result";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -62,6 +56,17 @@ struct ProfileShortcutGroup {
     profile_id: String,
     primary: String,
     alternate: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    capture_on_press: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copy_index: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShortcutCapture {
+    profile_id: String,
+    route: Route,
+    copy_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -323,6 +328,12 @@ impl Preferences {
         }
         for (index, group) in self.profile_shortcuts.groups_mut().into_iter().enumerate() {
             let first_slot = FIRST_PROFILE_SLOT + index * 2;
+            if index == 0 || !group.capture_on_press {
+                group.copy_index = None;
+            }
+            if group.enabled && group.capture_on_press && index != 0 && group.copy_index.is_none() {
+                return Err(format!("{}需要指定复制区域。", SLOTS[first_slot]));
+            }
             if (group.enabled || !group.profile_id.is_empty())
                 && !is_capture_profile_id(&group.profile_id)
             {
@@ -366,6 +377,26 @@ impl Preferences {
             }
         }
         Ok(chords)
+    }
+
+    fn verify_capture_shortcuts(&self, workspace: &Workspace) -> UiResult<()> {
+        for (route, group) in self.profile_shortcuts.groups() {
+            if !group.enabled || !group.capture_on_press {
+                continue;
+            }
+            let profile = workspace
+                .load_capture_profile(&group.profile_id)
+                .map_err(|error| error.to_string())?;
+            if route.copies()
+                && !group
+                    .copy_index
+                    .and_then(|index| profile.regions.get(index))
+                    .is_some_and(|region| region.enabled)
+            {
+                return Err("请为热键选择固定且已启用的复制区域。".into());
+            }
+        }
+        Ok(())
     }
 
     fn profile_missing(&self, workspace: &Workspace) -> hotkey::Slots<bool> {
@@ -528,6 +559,29 @@ impl Runtime {
             });
     }
 
+    fn shortcut_capture(&self, trigger: hotkey::Trigger) -> Option<ShortcutCapture> {
+        let slot = trigger.slot.checked_sub(FIRST_PROFILE_SLOT)?;
+        let (route, group) = *self.preferences.profile_shortcuts.groups().get(slot / 2)?;
+        if !group.capture_on_press {
+            return None;
+        }
+        let Action::Profile {
+            profile_id,
+            route: active_route,
+        } = self.active_action(trigger.slot, Some(trigger.revision))?
+        else {
+            return None;
+        };
+        if active_route != route || (route.copies() && group.copy_index.is_none()) {
+            return None;
+        }
+        Some(ShortcutCapture {
+            profile_id,
+            route,
+            copy_index: group.copy_index,
+        })
+    }
+
     fn active_action(&self, slot: usize, generation: Option<u64>) -> Option<Action> {
         if self.closing {
             return None;
@@ -607,6 +661,7 @@ pub async fn update_capture_controls(
     background(move || {
         let state = app.state::<Chrome>();
         let workspace = &app.state::<Project>().workspace;
+        preferences.verify_capture_shortcuts(workspace)?;
         let missing = preferences.profile_missing(workspace);
         if let Some(slot) = missing.iter().position(|missing| *missing) {
             return Err(format!("{}引用的采集配置不可用。请重新选择。", SLOTS[slot]));
@@ -631,6 +686,7 @@ pub async fn update_capture_controls(
         let old_statuses = runtime.registration.statuses();
         let current_revision = runtime.revision;
         let affected = preferences.bindings() != runtime.preferences.bindings()
+            || preferences.profile_shortcuts != runtime.preferences.profile_shortcuts
             || missing != runtime.missing_profiles;
         let next_generation = runtime.generation.wrapping_add(1);
 
@@ -777,9 +833,21 @@ impl ForegroundAction {
             return;
         };
         // Do not reveal the workbench while an authorized capture has hidden it.
-        let Ok(_foreground_permission) = project.capture.try_lock() else {
+        let Ok(foreground_permission) = project.capture.try_lock() else {
             return;
         };
+        if let Self::Hotkey(trigger) = &self {
+            let capture = chrome
+                .runtime
+                .try_lock()
+                .ok()
+                .and_then(|runtime| runtime.shortcut_capture(*trigger));
+            if let Some(capture) = capture {
+                drop(foreground_permission);
+                confirm_shortcut_capture(app, *trigger, capture);
+                return;
+            }
+        }
         let selection = match self {
             Self::Show => None,
             Self::Profiles => Some(Selection::from(Action::Workbench)),
@@ -819,6 +887,42 @@ impl ForegroundAction {
         }
         changed(app);
     }
+}
+
+fn confirm_shortcut_capture(app: &AppHandle, trigger: hotkey::Trigger, capture: ShortcutCapture) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let still_authorized = || {
+            app.state::<Chrome>()
+                .runtime
+                .try_lock()
+                .ok()
+                .and_then(|runtime| runtime.shortcut_capture(trigger))
+                .as_ref()
+                == Some(&capture)
+        };
+        let result = crate::batch::capture_with_shortcut(
+            &app,
+            &window,
+            &capture.profile_id,
+            capture.route,
+            capture.copy_index,
+            still_authorized,
+        );
+        let notice = match result {
+            Ok(Some(result)) => result.shortcut_notice(),
+            Ok(None) => "已取消热键采集。".to_owned(),
+            Err(error) => error,
+        };
+        let _ = app.emit_to(
+            EventTarget::webview_window("main"),
+            SHORTCUT_CAPTURE_EVENT,
+            notice,
+        );
+    });
 }
 
 fn install_tray(app: &App) -> tauri::Result<()> {
@@ -1401,6 +1505,7 @@ mod tests {
                 profile_id: saved.id.clone(),
                 primary: format!("Ctrl+Alt+F{}", 13 + index * 2),
                 alternate: format!("Ctrl+Alt+F{}", 14 + index * 2),
+                ..ProfileShortcutGroup::default()
             };
         }
         workspace

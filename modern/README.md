@@ -51,3 +51,9 @@ Queue original images and rendered scenes, then select a local DOCX to create or
 The Windows x64 candidate includes aitsnap-legacy-import.exe. It imports selected old files into a new workspace and reports the original and imported file hashes. See LEGACY-IMPORT.md in the installation or portable directory. [Migration guide in the source tree](src-tauri/project-core/LEGACY-IMPORT.md)
 
 Windows x64 候选包含独立迁移工具 aitsnap-legacy-import.exe。将选定的旧文件导入新工作区后，可核对原件与导入文件的摘要。打开显式工作区后，可在截图区域的「迁移已归档的旧设置」中预览并应用支持的偏好。操作步骤见安装或便携目录中的 LEGACY-IMPORT.md。[源码中的迁移说明](src-tauri/project-core/LEGACY-IMPORT.md)
+
+### Confirmed capture shortcuts
+
+Each Save, Copy and Save and Copy shortcut group can opt in to open native capture confirmation directly from its registered primary or alternate key. The binding refers to a saved capture profile revision. Copy and Save and Copy also require an enabled region in that profile. The current display layout must agree with the saved layout. The operator reviews the physical regions and output before capture. Older settings without this opt-in continue to prepare the selected profile for review in the workbench.
+
+保存、复制、保存并复制的每组主键和备用键均可选择直接打开原生采集确认。先选择已保存的采集配置版本。复制类操作还须指定一个已启用的区域。布局变化后需在工作台重新核对配置。原生对话框确认后才读取像素。未启用此选项的旧设置继续载入采集配置供核对。

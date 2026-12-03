@@ -7,7 +7,14 @@ export type CaptureOutput = 'save' | 'copy' | 'save_and_copy';
 export type ControlSelection = {profileId:string|null; route:CaptureOutput|null};
 type Action = {kind:'workbench'} | {kind:'profile'; profileId:string; route:CaptureOutput};
 type Binding = {shortcut:string; action:Action};
-type ProfileShortcutGroup = {enabled:boolean; profileId:string; primary:string; alternate:string};
+type ProfileShortcutGroup = {
+  enabled:boolean;
+  profileId:string;
+  primary:string;
+  alternate:string;
+  captureOnPress?:boolean;
+  copyIndex?:number|null;
+};
 type ProfileShortcutKey = 'save'|'copy'|'saveAndCopy';
 type Preferences = {
   schemaVersion:number;
@@ -68,8 +75,40 @@ function ProfileOptions({selected, profiles}: {selected:string; profiles:Profile
 
 const message = (error:unknown) => typeof error === 'string' ? error : '无法完成热键和托盘操作。';
 
-export function CaptureControls({disabled, onSelection, legacyStartup}: {
+function ShortcutCopyRegion({profileId, layoutEpoch, value, change}: {
+  profileId:string;
+  layoutEpoch:number;
+  value:number|null;
+  change:(value:number|null)=>void;
+}) {
+  const [state,setState] = useState<{key:string; regions:{name:string; enabled:boolean}[]; error:string}>(
+    {key:'',regions:[],error:''},
+  );
+  const key = profileId + ':' + layoutEpoch;
+  useEffect(() => {
+    if (!profileId || !layoutEpoch) return;
+    let live = true;
+    void invoke<{profile:{regions:{name:string; enabled:boolean}[]}}>('open_capture_profile', {
+      id:profileId,layoutEpoch,
+    }).then(value => {
+      if (live) setState({key,regions:value.profile.regions,error:''});
+    }, error => {
+      if (live) setState({key,regions:[],error:message(error)});
+    });
+    return () => { live = false; };
+  },[key,profileId,layoutEpoch]);
+
+  return <label>热键复制区域<select value={value??''} onChange={event =>
+    change(event.target.value === '' ? null : Number(event.target.value))}>
+    <option value="">选择一张启用的原图</option>
+    {state.key===key&&state.regions.map((region,index)=>region.enabled&&
+      <option key={index} value={index}>{region.name}</option>)}
+  </select>{state.key===key&&state.error&&<span role="status">{state.error}</span>}</label>;
+}
+
+export function CaptureControls({disabled, onSelection, legacyStartup, layoutEpoch}: {
   disabled:boolean;
+  layoutEpoch:number;
   onSelection:(selection:ControlSelection)=>void;
   legacyStartup:{revision:string; value:boolean}|null;
 }) {
@@ -214,9 +253,14 @@ export function CaptureControls({disabled, onSelection, legacyStartup}: {
           <label className="check"><input type="checkbox" checked={group.enabled}
             onChange={event => changeGroup(key,{enabled:event.target.checked})}/>启用{label}热键组</label>
           <label>{label}采集配置版本<select value={group.profileId}
-            onChange={event => changeGroup(key,{profileId:event.target.value})}>
+            onChange={event => changeGroup(key,{profileId:event.target.value,copyIndex:null})}>
             <ProfileOptions selected={group.profileId} profiles={profiles}/>
           </select></label>
+          <label className="check"><input type="checkbox" checked={group.captureOnPress??false}
+            onChange={event => changeGroup(key,{captureOnPress:event.target.checked})}/>按下热键后立即打开采集确认</label>
+          {group.captureOnPress&&key!=='save'&&<ShortcutCopyRegion profileId={group.profileId}
+            layoutEpoch={layoutEpoch} value={group.copyIndex??null}
+            change={copyIndex=>changeGroup(key,{copyIndex})}/>}
           {SLOTS.map((slot,index) => {
             const title = index === 0 ? '主热键' : '备用热键';
             const status = registrationText(
@@ -230,7 +274,7 @@ export function CaptureControls({disabled, onSelection, legacyStartup}: {
           })}
         </fieldset>;
       })}
-      <p className="hint">三组输出热键只准备已保存的选区和输出方式，并保留当前前台窗口。切回工作台核对选区，再确认采集和复制。</p>
+      <p className="hint">输出热键默认准备已保存的选区和输出方式。启用直接确认后，按键会打开原生确认。请核对选区和输出，确认后才采集。</p>
       <label className="check"><input type="checkbox" checked={draft.startInTray} disabled={busy||!!controls.loadError}
         onChange={event => setDraft({...draft,startInTray:event.target.checked})}/>启动时进入通知区域</label>
       <label className="check"><input type="checkbox" checked={draft.minimizeToTray} disabled={busy||!!controls.loadError}
