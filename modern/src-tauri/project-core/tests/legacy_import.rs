@@ -975,7 +975,9 @@ fn compatible_legacy_scene_becomes_editable_with_original_bindings() {
     );
 
     let compatible = root.join("scene.json");
-    let original_scene = put(&compatible, scene());
+    let mut editable = scene();
+    editable["layers"][0]["destination"]["y"] = json!(2.0);
+    let original_scene = put(&compatible, editable);
     let incompatible = root.join("scene-fractional.json");
     let mut fractional = scene();
     fractional["revision"] = json!(3);
