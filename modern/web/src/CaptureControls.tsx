@@ -1,21 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { stageLegacyShortcuts, type LegacyShortcut, type ProfileShortcutGroup, type ProfileShortcutKey } from './legacyShortcutDraft';
 
 export type CaptureOutput = 'save' | 'copy' | 'save_and_copy';
 export type ControlSelection = {profileId:string|null; route:CaptureOutput|null};
 type Action = {kind:'workbench'} | {kind:'profile'; profileId:string; route:CaptureOutput};
 type Binding = {shortcut:string; action:Action};
-type ProfileShortcutGroup = {
-  enabled:boolean;
-  profileId:string;
-  primary:string;
-  alternate:string;
-  captureOnPress?:boolean;
-  copyIndex?:number|null;
-};
-type ProfileShortcutKey = 'save'|'copy'|'saveAndCopy';
 type Preferences = {
   schemaVersion:number;
   primary:Binding|null;
@@ -106,17 +98,27 @@ function ShortcutCopyRegion({profileId, layoutEpoch, value, change}: {
   </select>{state.key===key&&state.error&&<span role="status">{state.error}</span>}</label>;
 }
 
-export function CaptureControls({disabled, onSelection, legacyStartup, layoutEpoch}: {
+export function CaptureControls({disabled, onSelection, legacyStartup, layoutEpoch, legacyShortcuts}: {
   disabled:boolean;
   layoutEpoch:number;
   onSelection:(selection:ControlSelection)=>void;
   legacyStartup:{revision:string; value:boolean}|null;
+  legacyShortcuts:LegacyShortcut[]|null;
 }) {
   const [controls,setControls] = useState<Controls|null>(null);
   const [draft,setDraft] = useState<Preferences|null>(null);
   const [profiles,setProfiles] = useState<Profile[]>([]);
   const [working,setWorking] = useState(false);
   const [notice,setNotice] = useState('');
+  const lastShortcutDraft = useRef<LegacyShortcut[]|null>(null);
+  useEffect(() => {
+    if (!legacyShortcuts || !controls || lastShortcutDraft.current === legacyShortcuts) return;
+    lastShortcutDraft.current = legacyShortcuts;
+    setDraft(current => current && {
+      ...current, profileShortcuts:stageLegacyShortcuts(current.profileShortcuts,legacyShortcuts),
+    });
+    setNotice('已填入停用的旧热键草稿。选择采集配置，确认设置后再启用。');
+  },[controls,legacyShortcuts]);
 
   useEffect(() => {
     if (legacyStartup) setDraft(current => current && {...current, startInTray:legacyStartup.value});

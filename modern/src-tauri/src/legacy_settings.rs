@@ -7,7 +7,10 @@ use crate::{
 use aitsnap_capture_core::{Display, displays};
 use aitsnap_project_core::{
     CaptureProfileRevision,
-    legacy::{LegacySettingsPreview, LegacySettingsSource},
+    legacy::{
+        LegacySceneChoice, LegacySceneDraft, LegacySceneSources, LegacySettingsPreview,
+        LegacySettingsSource,
+    },
     word::ReportLayout,
 };
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
@@ -436,4 +439,44 @@ mod tests {
             .is_err()
         );
     }
+}
+#[tauri::command]
+pub async fn legacy_scene_sources(
+    app: AppHandle,
+    window: WebviewWindow,
+) -> UiResult<LegacySceneSources> {
+    owned(&window)?;
+    background(move || {
+        app.state::<Project>()
+            .workspace
+            .legacy_scene_sources()
+            .map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn review_legacy_scene(
+    app: AppHandle,
+    window: WebviewWindow,
+    choice: LegacySceneChoice,
+    batch_id: String,
+) -> UiResult<Option<LegacySceneDraft>> {
+    owned(&window)?;
+    background(move || {
+        let project = app.state::<Project>();
+        let read = || project.workspace.draft_legacy_scene(&choice, &batch_id)
+            .map_err(|error| error.to_string());
+        let draft = read()?;
+        if !confirm(&window, "确认打开已归档场景", format!(
+            "{} · 旧版版本 {} · {} 项图层\n来源：{}\n原模板和原图将保留。草稿可撤销，并可另外保存为新版本。",
+            draft.name, choice.revision, draft.scene.layers.len(), choice.archive,
+        )) {
+            return Ok(None);
+        }
+        if read()? != draft {
+            return Err("归档场景或原图已更改。请重新核对。".into());
+        }
+        Ok(Some(draft))
+    }).await
 }

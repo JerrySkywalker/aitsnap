@@ -11,6 +11,8 @@ commands.allow = [
   "save_legacy_capture_profile",
   "preview_legacy_rollback",
   "rollback_legacy_preferences",
+  "legacy_scene_sources",
+  "review_legacy_scene",
   "capture_options",
   "retry_global_shortcut",
   "capture_controls",

@@ -58,7 +58,7 @@ fn selected_scene(
     ))
 }
 
-fn color(text: &str) -> Result<[u8; 4], ProjectError> {
+pub(super) fn color(text: &str) -> Result<[u8; 4], ProjectError> {
     let mut result = [0, 0, 0, 255];
     for (position, pair) in text.as_bytes()[1..].chunks_exact(2).enumerate() {
         let octet = std::str::from_utf8(pair)

@@ -23,12 +23,72 @@ pub struct LegacySettingsPreview {
     pub active_profile_index: usize,
     pub start_in_tray: Option<bool>,
     pub preview_fps: Option<u8>,
+    pub color_mode: Option<LegacyColorMode>,
+    pub shortcuts: Vec<LegacyShortcutPreview>,
     pub capture_context: LegacyCaptureContextPreview,
     pub word_report_layout: Option<ReportLayout>,
     pub word_report_automatic_name: bool,
     pub original_export: Option<LegacyOriginalExportPreview>,
     pub profiles: Vec<LegacyProfilePreview>,
     pub archived_only: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LegacyColorMode {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyShortcutPreview {
+    pub route: crate::CaptureBatchRoute,
+    pub primary: Option<String>,
+    pub alternate: Option<String>,
+    pub was_enabled: Option<bool>,
+}
+
+fn project_shortcuts(document: &Value) -> Vec<LegacyShortcutPreview> {
+    use crate::CaptureBatchRoute::*;
+    let valid = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| {
+                !text.is_empty() && text.len() <= 40 && !text.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+    };
+    let enabled = document
+        .get("hotkeysEnabled")
+        .and_then(Value::as_array)
+        .filter(|items| items.len() == 3 && items.iter().all(Value::is_boolean));
+    [
+        (Save, "saveHotkey", "save"),
+        (Copy, "copyHotkey", "copy"),
+        (SaveAndCopy, "bothHotkey", "both"),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(index, (route, key, alternate_key))| {
+        let primary = valid(document.get(key));
+        let alternate = valid(
+            document
+                .get("alternateHotkeys")
+                .and_then(|keys| keys.get(alternate_key)),
+        );
+        if primary.is_none() && alternate.is_none() {
+            return None;
+        }
+        Some(LegacyShortcutPreview {
+            route,
+            primary,
+            alternate,
+            was_enabled: enabled.and_then(|items| items[index].as_bool()),
+        })
+    })
+    .collect()
 }
 
 const CONTEXT_FIELDS: [&str; 5] = ["testId", "device", "station", "operator", "sequence"];
@@ -207,6 +267,12 @@ fn project(
         .and_then(Value::as_u64)
         .filter(|rate| matches!(*rate, 1 | 2 | 5))
         .map(|rate| rate as u8);
+    let color_mode = match document["appearance"]["colorMode"].as_str() {
+        Some("light") => Some(LegacyColorMode::Light),
+        Some("dark") => Some(LegacyColorMode::Dark),
+        _ => None,
+    };
+    let shortcuts = project_shortcuts(&document);
     let capture_context = project_capture_context(&document)?;
     let report = document.get("wordReport");
     let word_report_layout = match report
@@ -229,6 +295,16 @@ fn project(
             "startInTray" => start_in_tray.is_none(),
             "livePreview" => preview_fps.is_none(),
             "wordReport" => word_report_layout.is_none(),
+            "appearance" => color_mode.is_none(),
+            "saveHotkey" => !shortcuts.iter().any(|group| {
+                group.route == crate::CaptureBatchRoute::Save && group.primary.is_some()
+            }),
+            "copyHotkey" => !shortcuts.iter().any(|group| {
+                group.route == crate::CaptureBatchRoute::Copy && group.primary.is_some()
+            }),
+            "bothHotkey" => !shortcuts.iter().any(|group| {
+                group.route == crate::CaptureBatchRoute::SaveAndCopy && group.primary.is_some()
+            }),
             "format" => original_export.is_none(),
             "filenameTemplate" => original_export
                 .as_ref()
@@ -254,6 +330,17 @@ fn project(
             "fps" => None,
             _ => Some("livePreview.otherFields".to_owned()),
         }));
+    }
+    if let Some(appearance) = document["appearance"]
+        .as_object()
+        .filter(|_| color_mode.is_some())
+    {
+        archived_only.extend(
+            appearance
+                .keys()
+                .filter(|key| *key != "colorMode")
+                .map(|key| format!("appearance.{key}")),
+        );
     }
     if let Some(report) = report
         .and_then(Value::as_object)
@@ -303,6 +390,8 @@ fn project(
         active_profile_index: settings.active_profile,
         start_in_tray,
         preview_fps,
+        color_mode,
+        shortcuts,
         capture_context,
         word_report_layout,
         word_report_automatic_name,
@@ -517,6 +606,39 @@ mod tests {
             "saveHotkey":"Ctrl+Alt+S",
             "wordReport":{"enabled":true,"documentPath":"C:/outside/report.docx"}
         })
+    }
+
+    #[test]
+    fn only_plain_legacy_theme_and_bounded_shortcut_fields_are_projected() {
+        let mut settings = fixture(6);
+        settings["appearance"] = json!({"colorMode":"dark","language":"zh-CN"});
+        settings["alternateHotkeys"] = json!({"copy":" Ctrl+F11 ", "both":"no\ncontrol"});
+        settings["hotkeysEnabled"] = json!([true, false, true]);
+        let preview = projected(settings.clone(), 6);
+        assert_eq!(preview.color_mode, Some(LegacyColorMode::Dark));
+        assert!(
+            preview
+                .archived_only
+                .iter()
+                .any(|field| field == "appearance.language")
+        );
+        assert_eq!(preview.shortcuts.len(), 2);
+        let copy = &preview.shortcuts[1];
+        assert_eq!(copy.route, crate::CaptureBatchRoute::Copy);
+        assert_eq!(copy.alternate.as_deref(), Some("Ctrl+F11"));
+        assert_eq!(copy.primary, None);
+        assert_eq!(copy.was_enabled, Some(false));
+
+        settings["appearance"]["colorMode"] = json!("oled");
+        settings["hotkeysEnabled"] = json!([true, "unexpected", false]);
+        let unsupported = projected(settings, 6);
+        assert_eq!(unsupported.color_mode, None);
+        assert!(
+            unsupported
+                .shortcuts
+                .iter()
+                .all(|group| group.was_enabled.is_none())
+        );
     }
 
     fn projected(value: Value, version: u32) -> LegacySettingsPreview {
@@ -821,14 +943,15 @@ mod tests {
                 "livePreview.enabled",
                 "livePreview.followScreen",
                 "outputDirectory",
-                "saveHotkey",
                 "wordReport",
             ] {
                 assert!(preview.archived_only.iter().any(|name| name == field));
             }
             let serialized = serde_json::to_string(&preview).unwrap();
             assert!(!serialized.contains("C:/outside"));
-            assert!(!serialized.contains("Ctrl+Alt+S"));
+            assert_eq!(preview.shortcuts.len(), 1);
+            assert_eq!(preview.shortcuts[0].primary.as_deref(), Some("Ctrl+Alt+S"));
+            assert_eq!(preview.shortcuts[0].was_enabled, None);
             let profile = preview.profiles[0].calibrated_profile(displays()).unwrap();
             assert_eq!(profile.regions[0].rect.x, -40);
             assert!(!profile.regions[0].enabled);

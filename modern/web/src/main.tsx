@@ -4,7 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import './modern.css';
-import { installAppearance, themePreference } from './appearance';
+import { installAppearance, themePreference, type ThemePreference } from './appearance';
+import type { LegacyShortcut } from './legacyShortcutDraft';
 import { WordReportPane } from './WordReportPane';
 import { createReportLayoutDraft, defaultReportLayout, type ReportLayout } from './reportLayoutDraft';
 import { WorkbenchTitlebar } from './WorkbenchTitlebar';
@@ -14,6 +15,7 @@ import { CaptureBatchPane } from './CaptureBatchPane';
 import { createProfileLoadOrder, type LegacyProfileCue } from './captureProfileLoad';
 import { CaptureControls, type ControlSelection } from './CaptureControls';
 import { LegacySettingsMigration, type LegacySettingsSource } from './LegacySettingsMigration';
+import { LegacySceneImport, type LegacySceneChoice } from './LegacySceneImport';
 import { RegionOutputWindow, SceneOutputWindow } from './PreviewOutputWindow';
 import {
   defaultLayerOptions, fitLayer, groupSelection, isLayerLocked, placeSelection,
@@ -165,6 +167,16 @@ function App() {
   const [legacyProfileCue,setLegacyProfileCue]=useState<LegacyProfileCue|null>(null);
   const [profileLoadOrder]=useState(createProfileLoadOrder);
   const [legacyStartup,setLegacyStartup]=useState<{revision:string; value:boolean}|null>(null);
+  const [legacyShortcuts,setLegacyShortcuts]=useState<LegacyShortcut[]|null>(null);
+  const selectAppearance = (next: ThemePreference) => {
+    try {
+      appearance.select(next);
+      return true;
+    } catch {
+      setStatus('无法保存界面主题。请确认应用设置目录可写。');
+      return false;
+    }
+  };
   const [outputSession, setOutputSession] = useState<SceneOutputEpoch | null>(null);
   const activeOutput = useRef<ScenePublication<Scene> | null>(null);
   const publishInFlight = useRef(false);
@@ -292,6 +304,18 @@ function App() {
     setSceneName(revision.name);
     setStatus('已载入场景版本。');
   });
+  const openLegacyScene = (choice:LegacySceneChoice,batchId:string) => void run(async () => {
+    const draft = await invoke<{name:string; scene:Scene}|null>('review_legacy_scene',{choice,batchId});
+    if (!draft) {
+      setStatus('已取消打开归档场景。');
+      return;
+    }
+    setHistory(current=>record(current,draft.scene));
+    setSelectedLayers([]);
+    setSceneName(draft.name);
+    setView(null);
+    setStatus('旧场景已打开为草稿，可撤销或保存为新版本。');
+  });
   const render = () => void run(async () => {
     const png=await invoke<ArrayBuffer>('render_preview',{scene});
     setView({url:URL.createObjectURL(new Blob([png],{type:'image/png'})),scene});
@@ -322,19 +346,15 @@ function App() {
         <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
         <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}
-          layoutEpoch={options.layoutEpoch}/>
-        <label className="appearance-choice">界面主题<select value={preferredTheme} onChange={event => {
-          try {
-            appearance.select(themePreference(event.target.value));
-          } catch {
-            setStatus('无法保存界面主题。请确认应用设置目录可写。');
-          }
-        }}>
+          layoutEpoch={options.layoutEpoch} legacyShortcuts={legacyShortcuts}/>
+        <label className="appearance-choice">界面主题<select value={preferredTheme}
+          onChange={event => selectAppearance(themePreference(event.target.value))}>
           <option value="system">跟随系统</option>
           <option value="light">浅色</option>
           <option value="dark">深色</option>
         </select></label>
         <LegacySettingsMigration disabled={busy} beginContextReview={beginContextReview}
+          onTheme={selectAppearance} onShortcutDraft={groups=>setLegacyShortcuts([...groups])}
           canExportOriginal={!!asset} onExportOriginal={(source, format) => saveOriginalCopy(format, source)}
           beginReportLayoutReview={expected=>reportLayoutDraft.beginReview(expected,setReportLayout)}
           onSuggestWordName={source=>{setLegacyWordName(source);setStatus("已将文件名建议带到 Word 报告草稿。");}}
@@ -374,6 +394,7 @@ function App() {
       </section>
       <section id="scene-pane" className="pane scene" aria-label="合成" tabIndex={-1}>
         <h2>场景合成</h2>
+        <LegacySceneImport disabled={busy} openDraft={openLegacyScene}/>
         <div className="preview">
           {view?.scene===scene ? <img src={view.url} alt="场景合成预览"/> : asset ? <AssetThumbnail asset={asset}/> : <span>添加原图以创建场景。</span>}
         </div>

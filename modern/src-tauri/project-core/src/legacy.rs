@@ -7,11 +7,15 @@ mod contracts;
 mod daily_target_index;
 #[cfg(windows)]
 pub(crate) use daily_target_index::basename_is_valid as valid_legacy_report_name;
+mod editable_scene;
 mod export_naming;
 mod renderer;
 mod settings;
 pub use crate::capture_profiles::LegacySettingsSource;
 pub use daily_target_index::LegacyDailyTargetIndexReceipt;
+pub use editable_scene::{
+    LegacySceneChoice, LegacySceneDraft, LegacySceneSources, LegacySceneTemplate,
+};
 pub use export_naming::{
     LegacyOriginalExportPreview, LegacyOriginalFormat, LegacyOriginalNameIssue,
 };

@@ -961,3 +961,85 @@ fn legacy_daily_plan_uses_unicode_root_and_date_without_changing_archived_files(
     assert_eq!(fs::read(&index).unwrap(), index_bytes);
     assert!(inspect(&destination).is_ok());
 }
+#[test]
+fn compatible_legacy_scene_becomes_editable_with_original_bindings() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let original = root.join("original.png");
+    let image = encode(ImageFormat::Png);
+    fs::write(&original, &image).unwrap();
+    let batch_path = root.join("batch.json");
+    put(
+        &batch_path,
+        batch("scene-fixture", "batch", "original.png", &digest(&image)),
+    );
+
+    let compatible = root.join("scene.json");
+    let original_scene = put(&compatible, scene());
+    let incompatible = root.join("scene-fractional.json");
+    let mut fractional = scene();
+    fractional["revision"] = json!(3);
+    fractional["layers"][0]["destination"]["rotationDeg"] = json!(22.5);
+    put(&incompatible, fractional);
+
+    let destination = root.join("Modern");
+    let input = [
+        Input {
+            kind: InputKind::Batch,
+            path: batch_path,
+        },
+        Input {
+            kind: InputKind::Scene,
+            path: compatible.clone(),
+        },
+        Input {
+            kind: InputKind::Scene,
+            path: incompatible,
+        },
+    ];
+    let receipt = import_new(&input, &destination).unwrap();
+    let workspace = Workspace::open(&destination).unwrap();
+    let sources = workspace.legacy_scene_sources().unwrap();
+    assert_eq!(sources.batches, ["scene-fixture"]);
+    assert_eq!(sources.templates.len(), 2);
+    let choice = &sources.templates[0].choice;
+    assert_eq!(choice.revision, 2);
+    let draft = workspace
+        .draft_legacy_scene(choice, "scene-fixture")
+        .unwrap();
+    let layer = &draft.scene.layers[0];
+    assert!(layer.options.locked);
+    assert_eq!(layer.options.rotate_degrees, 90);
+    assert_eq!(layer.options.group_id, Some(1));
+    assert_eq!(layer.options.crop.unwrap().width, 2);
+    assert_eq!(
+        layer.asset_id,
+        receipt.artifacts[0].modern_asset_id.as_deref().unwrap()
+    );
+    assert!(workspace.list_scenes().unwrap().is_empty());
+    assert!(workspace.draft_legacy_scene(choice, "absent").is_err());
+    assert!(
+        workspace
+            .draft_legacy_scene(&sources.templates[1].choice, "scene-fixture")
+            .is_err()
+    );
+
+    // Render the representable draft before independently saving a revision.
+    // Duplicate scene IDs remain separately selectable in the Modern workbench.
+    let rendered = workspace.render_png(&draft.scene).unwrap();
+    assert!(!rendered.is_empty());
+    let name = draft.name.clone();
+    let revision = workspace.save_scene(&name, draft.scene.clone()).unwrap();
+    assert_eq!(workspace.load_scene(&revision.id).unwrap(), draft.scene);
+    assert_eq!(fs::read(&compatible).unwrap(), original_scene);
+    assert_eq!(fs::read(&original).unwrap(), image);
+    let archived = destination.join("legacy").join(&choice.archive);
+    fs::write(&archived, b"changed scene archive bytes").unwrap();
+    assert!(
+        workspace
+            .draft_legacy_scene(choice, "scene-fixture")
+            .is_err()
+    );
+    fs::write(&archived, original_scene).unwrap();
+    assert!(inspect(&destination).is_ok());
+}

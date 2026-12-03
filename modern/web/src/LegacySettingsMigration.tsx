@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import type { CaptureRect } from './LiveCapturePreview';
+import type { LegacyShortcut } from './legacyShortcutDraft';
 import { reportLayoutLabels, type ReportLayout, type ReportLayoutReview } from './reportLayoutDraft';
 
 type Source = {archive: string; sha256: string; schemaVersion: number};
@@ -32,6 +33,8 @@ type Review = {
     activeProfileIndex: number;
     startInTray: boolean | null;
     previewFps: number | null;
+    colorMode: 'light' | 'dark' | null;
+    shortcuts: LegacyShortcut[];
     captureContext: {text: string | null; fields: ContextField[]};
     wordReportLayout: ReportLayout | null;
     wordReportAutomaticName: boolean;
@@ -44,11 +47,12 @@ type Review = {
   profileIssues: (string | null)[];
 };
 
+const legacyRouteLabels = {save:'保存',copy:'复制',save_and_copy:'保存并复制'};
 const describeStartup = (enabled: boolean) => enabled ? '进入通知区域' : '显示工作台';
 
 export function LegacySettingsMigration({
   disabled, beginContextReview, beginReportLayoutReview, onPreferencesApplied, onProfileSaved,
-  canExportOriginal, onExportOriginal, onSuggestWordName,
+  canExportOriginal, onExportOriginal, onSuggestWordName, onTheme, onShortcutDraft,
 }: {
   disabled: boolean;
   beginContextReview: () => (text: string) => boolean;
@@ -58,6 +62,8 @@ export function LegacySettingsMigration({
   canExportOriginal: boolean;
   onExportOriginal: (source: Source, format: ExportFormat) => void;
   onSuggestWordName: (source: Source) => void;
+  onTheme: (choice: 'light' | 'dark') => boolean;
+  onShortcutDraft: (source: LegacyShortcut[]) => void;
 }) {
   const [sources, setSources] = useState<Source[] | null>(null);
   const [selected, setSelected] = useState('');
@@ -228,6 +234,23 @@ export function LegacySettingsMigration({
           <p>此归档没有可直接应用的启动或预览速度设置。</p>}
         <button type="button" disabled={!startup && !previewRate} onClick={apply}>应用所选偏好</button>
       </fieldset>
+      {exactReview && review.archived.colorMode && <fieldset disabled={busy}>
+        <legend>旧界面主题</legend>
+        <button type="button" onClick={() => {
+          if (review.archived.colorMode && onTheme(review.archived.colorMode)) setNotice('已保存旧版主题偏好。');
+        }}>应用旧版{review.archived.colorMode==='light'?'浅色':'深色'}主题</button>
+      </fieldset>}
+      {exactReview && review.archived.shortcuts.length>0 && <fieldset disabled={busy}>
+        <legend>旧热键</legend>
+        <ul>{review.archived.shortcuts.map(group=><li key={group.route}>
+          {legacyRouteLabels[group.route]} · {group.primary??'无主键'} / {group.alternate??'无备用键'}
+          {group.wasEnabled!==null&&' · 旧版'+(group.wasEnabled?'启用':'停用')}
+        </li>)}</ul>
+        <button type="button" onClick={() => {
+          onShortcutDraft(review.archived.shortcuts);
+          setNotice('已将旧热键填入热键和托盘中的停用草稿。');
+        }}>将旧热键填入停用草稿</button>
+      </fieldset>}
       <fieldset disabled={busy}>
         <legend>截图上下文草稿</legend>
         <ul>

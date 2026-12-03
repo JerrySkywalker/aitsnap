@@ -48,7 +48,7 @@ pub(super) struct Scene {
     pub schema_version: u32,
     pub scene_id: String,
     pub revision: u32,
-    name: String,
+    pub name: String,
     pub canvas: Canvas,
     pub layers: Vec<Layer>,
     #[serde(default)]
@@ -75,7 +75,7 @@ pub(super) struct Layer {
     pub z_index: i32,
     pub visible: bool,
     #[serde(default)]
-    locked: bool,
+    pub locked: bool,
     #[serde(default = "yes")]
     pub preserve_aspect: bool,
     pub missing_source_policy: String,
