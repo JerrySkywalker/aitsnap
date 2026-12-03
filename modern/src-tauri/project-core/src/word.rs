@@ -16,6 +16,11 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(all(windows, feature = "legacy-import"))]
+mod legacy_daily;
+#[cfg(all(windows, feature = "legacy-import"))]
+pub use legacy_daily::LegacyDailyPlan;
+
 const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
 const MAX_QUEUE_ENTRIES: usize = 10_000;
@@ -57,6 +62,14 @@ pub enum ReportInput {
 pub struct DailyReportDate<'a> {
     pub day: &'a str,
     pub original_sha256: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+struct DailyChoice<'a> {
+    date: DailyReportDate<'a>,
+    capture_root: Option<[u64; 3]>,
+    #[cfg(windows)]
+    approved_target: Option<(&'a ReportBinding, Option<&'a str>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -114,6 +127,8 @@ pub struct ReportJob {
     pub heading: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_capture_root: Option<[u64; 3]>,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<ReportBinding>,
@@ -407,14 +422,26 @@ impl ReportQueue {
         date: DailyReportDate<'_>,
     ) -> Result<ReportJob, ProjectError> {
         check_daily_date(date.day)?;
-        self.enqueue_selected(input, target, mode, layout, heading, Some(date))
+        self.enqueue_selected(
+            input,
+            target,
+            mode,
+            layout,
+            heading,
+            Some(DailyChoice {
+                date,
+                capture_root: None,
+                #[cfg(windows)]
+                approved_target: None,
+            }),
+        )
     }
 
     pub fn daily_target(&self, date: &str) -> Result<Option<(PathBuf, ReportMode)>, ProjectError> {
         check_daily_date(date)?;
         let _guard = self.lock()?;
         Ok(self
-            .daily_target_unlocked(&self.list_unlocked()?, date, None)?
+            .daily_target_unlocked(&self.list_unlocked()?, date, None, None)?
             .map(|route| (route.first.target, route.mode)))
     }
 
@@ -422,12 +449,14 @@ impl ReportQueue {
         &self,
         entries: &[ReportStatus],
         date: &str,
+        capture_root: Option<[u64; 3]>,
         executing: Option<&str>,
     ) -> Result<Option<DailyTarget>, ProjectError> {
         let mut reports = entries.iter().filter(|status| {
             // NoWrite is only returned for a proven create collision. An older recovered
             // marker without proof is still Uncertain and must retain the target binding.
             status.job.daily_date.as_deref() == Some(date)
+                && status.job.daily_capture_root == capture_root
                 && !(status.job.mode == ReportMode::Create && status.state == ReportState::NoWrite)
         });
         let Some(first) = reports.next() else {
@@ -488,10 +517,11 @@ impl ReportQueue {
         mode: ReportMode,
         layout: ReportLayout,
         heading: &str,
-        daily: Option<DailyReportDate<'_>>,
+        daily: Option<DailyChoice<'_>>,
     ) -> Result<ReportJob, ProjectError> {
-        let daily_date = daily.map(|date| date.day);
-        let original_sha256 = daily.and_then(|date| date.original_sha256);
+        let daily_date = daily.map(|choice| choice.date.day);
+        let capture_root = daily.and_then(|choice| choice.capture_root);
+        let original_sha256 = daily.and_then(|choice| choice.date.original_sha256);
         if original_sha256.is_some() && !matches!(input, [ReportInput::Original { .. }]) {
             return Err(ProjectError::Invalid(
                 "archived report date requires one original",
@@ -505,10 +535,28 @@ impl ReportQueue {
         }
         let _guard = self.lock()?;
         let selected = storage::checked_destination(target, "docx")?;
-        let route = daily_date
-            .map(|date| self.daily_target_unlocked(&self.list_unlocked()?, date, None))
-            .transpose()?
-            .flatten();
+        let route = if let Some(date) = daily_date {
+            let entries = self.list_unlocked()?;
+            if capture_root.is_some()
+                && let [ReportInput::Original { asset_id, .. }] = input
+                && entries.iter().any(|entry| {
+                    entry.job.daily_date.as_deref() == Some(date)
+                        && entry.job.daily_capture_root == capture_root
+                        && entry.job.asset_id == *asset_id
+                        && !matches!(
+                            entry.state,
+                            ReportState::Cancelled | ReportState::RolledBack | ReportState::NoWrite
+                        )
+                })
+            {
+                return Err(ProjectError::Conflict(
+                    "the original already has a report on this route",
+                ));
+            }
+            self.daily_target_unlocked(&entries, date, capture_root, None)?
+        } else {
+            None
+        };
         if let Some(daily) = &route {
             if mode != daily.mode {
                 return Err(ProjectError::Conflict(
@@ -520,6 +568,16 @@ impl ReportQueue {
         #[cfg(windows)]
         let (binding, original_target_sha256) =
             storage::report_target::snapshot_for(&selected, mode == ReportMode::Append)?;
+        #[cfg(windows)]
+        if let Some((approved_binding, approved_digest)) =
+            daily.and_then(|choice| choice.approved_target)
+            && (binding != *approved_binding
+                || original_target_sha256.as_deref() != approved_digest)
+        {
+            return Err(ProjectError::Conflict(
+                "approved daily report target changed",
+            ));
+        }
         #[cfg(not(windows))]
         let original_target_sha256 = target_snapshot(&selected, mode)?;
         if let Some(daily) = &route {
@@ -587,6 +645,7 @@ impl ReportQueue {
             layout,
             heading: heading.to_owned(),
             daily_date: daily_date.map(str::to_owned),
+            daily_capture_root: capture_root,
             #[cfg(windows)]
             binding: Some(binding),
         };
@@ -683,7 +742,8 @@ impl ReportQueue {
         }
         let entries = self.list_unlocked()?;
         if let Some(date) = &job.daily_date
-            && let Some(daily) = self.daily_target_unlocked(&entries, date, Some(job_id))?
+            && let Some(daily) =
+                self.daily_target_unlocked(&entries, date, job.daily_capture_root, Some(job_id))?
         {
             if daily.mode != job.mode {
                 return Err(ProjectError::Conflict(
@@ -1087,6 +1147,15 @@ impl ReportQueue {
         check_context(&job.heading)?;
         if let Some(date) = &job.daily_date {
             check_daily_date(date)?;
+        }
+        #[cfg(windows)]
+        if let Some(root) = job.daily_capture_root
+            && (job.daily_date.is_none()
+                || job.binding.as_ref().map(|binding| binding.directory) != Some(root))
+        {
+            return Err(ProjectError::Integrity(
+                "daily report capture root binding is invalid",
+            ));
         }
         if job.items.len() > MAX_REPORT_ITEMS
             || job

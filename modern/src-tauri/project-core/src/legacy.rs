@@ -5,6 +5,8 @@
 mod context;
 mod contracts;
 mod daily_target_index;
+#[cfg(windows)]
+pub(crate) use daily_target_index::basename_is_valid as valid_legacy_report_name;
 mod export_naming;
 mod renderer;
 mod settings;
@@ -580,6 +582,7 @@ pub struct LegacyOriginalBatchDate {
     pub asset_sha256: String,
     manifest_sha256: String,
     original_sha256: String,
+    relative_path: String,
 }
 
 struct VerifiedOriginalManifest {
@@ -588,6 +591,70 @@ struct VerifiedOriginalManifest {
 }
 
 impl Workspace {
+    #[cfg(windows)]
+    pub(crate) fn selected_legacy_capture_root(
+        &self,
+        asset_id: &str,
+        selected_manifest: &Path,
+        expected: &LegacyOriginalBatchDate,
+        day: &str,
+    ) -> Result<(Arc<storage::Directory>, Option<String>), ProjectError> {
+        if self.legacy_original_batch_date(asset_id)?.as_ref() != Some(expected) {
+            return Err(ProjectError::Conflict(
+                "archived capture provenance changed",
+            ));
+        }
+        let (manifest_dir, filename) = selected_legacy_document(selected_manifest)?;
+        let bytes = manifest_dir.read_bounded(filename, MAX_DOCUMENT_BYTES)?;
+        if storage::sha256(&bytes) != expected.manifest_sha256 {
+            return Err(ProjectError::Conflict(
+                "select the exact legacy capture manifest used during import",
+            ));
+        }
+        let batch: Batch = from_json(&bytes)?;
+        let (image_dir, root) = if batch.extensions.storage_layout.as_deref() == Some("flat") {
+            let root = flat_image_root(selected_manifest)?;
+            (Arc::clone(&root), root)
+        } else {
+            let parent = manifest_dir.path().parent().ok_or(ProjectError::Invalid(
+                "select a batch directory inside the original capture root",
+            ))?;
+            let root = storage::Directory::open(parent, false)?;
+            (manifest_dir, root)
+        };
+        let original = read_relative(&image_dir, &expected.relative_path)?;
+        if storage::sha256(&original) != expected.original_sha256 {
+            return Err(ProjectError::Conflict(
+                "selected capture root has a changed original",
+            ));
+        }
+        let archive = self.root.child(OsStr::new("legacy"), false)?;
+        let receipt: ImportReceipt = archive.read_json("receipt.json", MAX_DOCUMENT_BYTES)?;
+        let target = if let Some(index) = receipt.daily_target_index {
+            let raw = archive.read_bounded(
+                daily_target_index::ARCHIVE_NAME,
+                daily_target_index::MAX_BYTES,
+            )?;
+            if daily_target_index::describe(&raw)? != index {
+                return Err(ProjectError::Integrity(
+                    "legacy daily target index provenance changed",
+                ));
+            }
+            let root_text = root.path().to_str().ok_or(ProjectError::Invalid(
+                "selected capture root is not valid Unicode",
+            ))?;
+            daily_target_index::target_for_selected_root(&raw, root_text, day)?
+        } else {
+            if archive.exists(OsStr::new(daily_target_index::ARCHIVE_NAME))? {
+                return Err(ProjectError::Integrity(
+                    "legacy daily target receipt is missing",
+                ));
+            }
+            None
+        };
+        Ok((root, target))
+    }
+
     /// Look up the capture time for one original linked by a verified legacy import.
     pub fn legacy_original_batch_date(
         &self,
@@ -681,6 +748,7 @@ fn verified_artifact_manifest(
                     asset_sha256,
                     manifest_sha256: source.sha256.clone(),
                     original_sha256: actual.source_sha256.clone(),
+                    relative_path: relative_path.clone(),
                 });
                 selected = Some(VerifiedOriginalManifest {
                     relative_path,

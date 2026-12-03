@@ -433,6 +433,74 @@ pub async fn report_disposition(
     .await
 }
 
+fn enqueue_legacy_daily_route(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    items: &[ReportInput],
+    layout: ReportLayout,
+    heading: &str,
+) -> UiResult<Option<ReportJob>> {
+    let [ReportInput::Original { asset_id, .. }] = items else {
+        return Err("旧版自动日报仅适用于一张已核验的归档原图。".into());
+    };
+    let review = archived_report_date(app, items)?;
+    let Some(manifest) = FileDialog::new()
+        .set_parent(window)
+        .set_title("选择导入时使用的旧版截图批次清单")
+        .add_filter("旧版批次清单", &["json"])
+        .pick_file()
+    else {
+        return Ok(None);
+    };
+
+    let queue = queue(app)?;
+    let plan = || {
+        queue
+            .plan_legacy_daily(
+                asset_id,
+                &manifest,
+                &review.source,
+                &review.local_day,
+                &review.filename,
+            )
+            .map_err(|error| error.to_string())
+    };
+    let approved = plan()?;
+    let action = match approved.mode() {
+        ReportMode::Create => "创建",
+        ReportMode::Append => "追加",
+    };
+    if !confirm(
+        window,
+        "确认旧版自动日报目标",
+        format!(
+            "本地截图日期：{}\n{}到：{}\n确认仅将报告加入队列。执行仍需再次选择目标并确认。",
+            approved.day(),
+            action,
+            approved.path().display()
+        ),
+    ) {
+        return Ok(None);
+    }
+    if archived_report_date(app, items)? != review || plan()? != approved {
+        return Err("原图、截图根目录或日报目标已更改。请重新核对。".into());
+    }
+
+    queue
+        .enqueue_legacy_daily(items, &approved, layout, heading)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+fn queued_row(job: ReportJob) -> ReportRow {
+    row(ReportStatus {
+        job,
+        state: ReportState::Queued,
+        commit: None,
+        archived: false,
+    })
+}
+
 #[tauri::command]
 pub async fn report_enqueue(
     app: AppHandle,
@@ -444,10 +512,22 @@ pub async fn report_enqueue(
     daily_name: Option<String>,
     legacy_automatic_source: Option<LegacySettingsSource>,
     use_archived_batch_date: Option<bool>,
+    use_legacy_daily_route: Option<bool>,
 ) -> UiResult<Option<ReportRow>> {
     background(move || {
         if items.is_empty() || items.len() > 16 {
             return Err("请选择 1 至 16 项报告图像。".into());
+        }
+        if use_legacy_daily_route.unwrap_or(false) {
+            if window.label() != "main"
+                || daily_name.is_some()
+                || legacy_automatic_source.is_some()
+                || use_archived_batch_date.unwrap_or(false)
+            {
+                return Err("请选择一种日报日期与目标来源。".into());
+            }
+            return enqueue_legacy_daily_route(&app, &window, &items, layout, &heading)
+                .map(|job| job.map(queued_row));
         }
         let archived = if use_archived_batch_date.unwrap_or(false) {
             if window.label() != "main" || daily_name.is_some() || legacy_automatic_source.is_some()
@@ -528,12 +608,7 @@ pub async fn report_enqueue(
             queue.enqueue_items(&items, path, mode, layout, &heading)
         }
         .map_err(|error| error.to_string())?;
-        Ok(Some(row(ReportStatus {
-            job,
-            state: ReportState::Queued,
-            commit: None,
-            archived: false,
-        })))
+        Ok(Some(queued_row(job)))
     })
     .await
 }

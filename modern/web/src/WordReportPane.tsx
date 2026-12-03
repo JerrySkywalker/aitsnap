@@ -76,11 +76,12 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
     [moved[index],moved[target]]=[moved[target],moved[index]];
     setItems(moved);
   };
-  const enqueue=(legacyAutomaticSource: LegacySettingsSource | null)=>void run(async()=>{
+  const enqueue=(legacyAutomaticSource: LegacySettingsSource | null, useLegacyDailyRoute=false)=>void run(async()=>{
     onQueueDraft();
     const result=await invoke<Report|null>('report_enqueue',{
       mode,layout,heading,items:items.map(item=>item.source),
-      dailyName:daily&&!useArchivedBatchDate?dailyName():null,legacyAutomaticSource,useArchivedBatchDate,
+      dailyName:daily&&!useArchivedBatchDate&&!useLegacyDailyRoute?dailyName():null,
+      legacyAutomaticSource,useArchivedBatchDate:useArchivedBatchDate&&!useLegacyDailyRoute,useLegacyDailyRoute,
     });
     if(result){
       if(legacyAutomaticSource)onLegacyWordNameUsed(legacyAutomaticSource);
@@ -150,6 +151,9 @@ export function WordReportPane({asset, scene, layout, onLayoutChange, onQueueDra
     </div>
     <div className="actions">
       <button type="button" className="primary" disabled={busy||!items.length} onClick={()=>enqueue(null)}>选择 DOCX 并排队</button>
+      {useArchivedBatchDate && <button type="button" disabled={busy} onClick={()=>enqueue(null, true)}>
+        核对截图根目录并使用旧版自动日报
+      </button>}
       {legacyWordName && mode==='create' && !daily &&
         <button type="button" disabled={busy||!items.length} onClick={()=>enqueue(legacyWordName)}>
           按旧版文件名建议选择新 DOCX

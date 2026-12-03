@@ -123,6 +123,11 @@ pub fn same_local_path(first: &Path, second: &Path) -> bool {
 }
 
 impl Directory {
+    #[cfg(all(windows, feature = "legacy-import"))]
+    pub(crate) fn local_identity(&self) -> Result<[u64; 3], ProjectError> {
+        self.report_directory_identity()
+    }
+
     pub fn read_bounded(
         &self,
         name: impl AsRef<OsStr>,

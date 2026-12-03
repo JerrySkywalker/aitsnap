@@ -830,3 +830,134 @@ fn imports_fixed_legacy_context_versions_and_checks_archived_bytes() {
     assert!(inspect(&result).is_err());
     assert_eq!(fs::read(&sources[1].path).unwrap(), v2_bytes);
 }
+#[test]
+fn legacy_daily_plan_uses_unicode_root_and_date_without_changing_archived_files() {
+    use aitsnap_project_core::word::{ReportInput, ReportLayout, ReportMode};
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path();
+    let first_root = home.join("截图集 Ω");
+    let second_root = home.join("second root");
+    let first = first_root.join("batch-A");
+    let second = second_root.join("batch-B");
+    let manifests = [first.join("batch.json"), second.join("batch.json")];
+    let image = encode(ImageFormat::Png);
+    for (batch_dir, manifest_path, id) in [
+        (&first, &manifests[0], "root-fixture-a"),
+        (&second, &manifests[1], "root-fixture-b"),
+    ] {
+        fs::create_dir_all(batch_dir).unwrap();
+        fs::write(batch_dir.join("original.png"), &image).unwrap();
+        put(
+            manifest_path,
+            batch(id, "batch", "original.png", &digest(&image)),
+        );
+    }
+    let day = "2024-01-01";
+    let stem = "AITSnap-20240101-120102000";
+    let proposed = format!("{stem}.docx");
+    let historic_doc = first_root.join(format!("{stem}-7.docx"));
+    fs::write(&historic_doc, b"untouched synthetic legacy document").unwrap();
+    for name in [&proposed, &format!("{stem}-1.docx")] {
+        fs::write(second_root.join(name), b"names already occupied").unwrap();
+    }
+    let windows_text = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+    let index = home.join("daily-targets-v1.json");
+    let old_entry = "1".repeat(64);
+    let index_bytes = put(
+        &index,
+        json!({
+            "schemaVersion":1,
+            "targets":{(old_entry):{
+                "root":windows_text(&first_root),
+                "date":day,
+                "documentPath":windows_text(&historic_doc),
+                "firstBatchTimeUtc":"2024-01-01T12:01:02.000Z"
+            }}
+        }),
+    );
+    let input = manifests.each_ref().map(|path| Input {
+        kind: InputKind::Batch,
+        path: path.to_path_buf(),
+    });
+    let destination = home.join("Modern");
+    let receipt = import_new_with_daily_target_index(&input, &index, &destination).unwrap();
+    assert_eq!(
+        receipt
+            .daily_target_index
+            .as_ref()
+            .unwrap()
+            .unicode_keys_unverified,
+        1
+    );
+    let workspace = Workspace::open(&destination).unwrap();
+    let ids = receipt
+        .artifacts
+        .iter()
+        .map(|row| row.modern_asset_id.as_deref().unwrap())
+        .collect::<Vec<_>>();
+    let report = |id: &str| {
+        [ReportInput::Original {
+            asset_id: id.to_owned(),
+            caption: "".into(),
+        }]
+    };
+    let proofs = ids
+        .iter()
+        .map(|id| workspace.legacy_original_batch_date(id).unwrap().unwrap())
+        .collect::<Vec<_>>();
+    let queue = workspace.report_queue().unwrap();
+    let first_plan = queue
+        .plan_legacy_daily(ids[0], &manifests[0], &proofs[0], day, &proposed)
+        .unwrap();
+    assert_eq!(first_plan.mode(), ReportMode::Append);
+    assert_eq!(first_plan.path(), historic_doc);
+    let second_plan = queue
+        .plan_legacy_daily(ids[1], &manifests[1], &proofs[1], day, &proposed)
+        .unwrap();
+    assert_eq!(second_plan.mode(), ReportMode::Create);
+    assert_eq!(
+        second_plan.path(),
+        second_root.join(format!("{stem}-2.docx"))
+    );
+    assert!(
+        queue
+            .plan_legacy_daily(ids[0], &manifests[1], &proofs[0], day, &proposed)
+            .is_err()
+    );
+    assert!(
+        queue
+            .enqueue_legacy_daily(&report(ids[1]), &first_plan, ReportLayout::Inline, "")
+            .is_err()
+    );
+
+    fs::write(&historic_doc, b"changed after confirmation").unwrap();
+    assert!(
+        queue
+            .enqueue_legacy_daily(&report(ids[0]), &first_plan, ReportLayout::Inline, "")
+            .is_err()
+    );
+    assert!(queue.list().unwrap().is_empty());
+    fs::write(&historic_doc, b"untouched synthetic legacy document").unwrap();
+    let first_job = queue
+        .enqueue_legacy_daily(&report(ids[0]), &first_plan, ReportLayout::Inline, "")
+        .unwrap();
+    let second_job = queue
+        .enqueue_legacy_daily(&report(ids[1]), &second_plan, ReportLayout::Table, "")
+        .unwrap();
+    assert!(first_job.daily_capture_root.is_some());
+    assert!(second_job.daily_capture_root.is_some());
+    assert_ne!(first_job.daily_capture_root, second_job.daily_capture_root);
+    assert_eq!(queue.daily_target(day).unwrap(), None);
+    assert!(
+        queue
+            .enqueue_legacy_daily(&report(ids[1]), &second_plan, ReportLayout::Inline, "")
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(&historic_doc).unwrap(),
+        b"untouched synthetic legacy document"
+    );
+    assert!(!second_plan.path().exists());
+    assert_eq!(fs::read(&index).unwrap(), index_bytes);
+    assert!(inspect(&destination).is_ok());
+}

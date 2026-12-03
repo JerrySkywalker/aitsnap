@@ -132,7 +132,7 @@ fn root_is_valid(root: &str) -> bool {
             .all(|part| storage::validate_component(OsStr::new(part)).is_ok())
 }
 
-fn basename_is_valid(name: &str, date: &str) -> bool {
+pub(crate) fn basename_is_valid(name: &str, date: &str) -> bool {
     let Some(stem) = name
         .strip_prefix("AITSnap-")
         .and_then(|text| text.strip_suffix(".docx"))
@@ -220,6 +220,31 @@ pub(super) fn describe(raw: &[u8]) -> Result<LegacyDailyTargetIndexReceipt, Proj
         unicode_keys_unverified,
         dispatch_enabled: false,
     })
+}
+
+// Compare against the selected directory. Embedded roots are never opened.
+#[cfg(windows)]
+pub(super) fn target_for_selected_root(
+    raw: &[u8],
+    selected_root: &str,
+    date: &str,
+) -> Result<Option<String>, ProjectError> {
+    let index: Index = serde_json::from_slice(raw)
+        .map_err(|_| ProjectError::Integrity("invalid legacy daily index"))?;
+    let as_windows = |path: &str| std::path::PathBuf::from(path.replace('/', "\\"));
+    let selected_root = as_windows(selected_root);
+    let mut matches = index.targets.into_values().filter(|target| {
+        target.date == date && storage::same_local_path(&as_windows(&target.root), &selected_root)
+    });
+    let Some(target) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(ProjectError::Integrity(
+            "ambiguous legacy daily root and date",
+        ));
+    }
+    Ok(target.document_path.rsplit('/').next().map(str::to_owned))
 }
 
 #[cfg(test)]
