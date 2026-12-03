@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import './modern.css';
+import { installAppearance, themePreference } from './appearance';
 import { WordReportPane } from './WordReportPane';
 import { createReportLayoutDraft, defaultReportLayout, type ReportLayout } from './reportLayoutDraft';
 import { WorkbenchTitlebar } from './WorkbenchTitlebar';
@@ -103,7 +104,10 @@ function AssetThumbnail({asset}: {asset:Asset}) {
   return url ? <img src={url} alt={'原图预览 '+asset.width+' × '+asset.height}/> : <span>正在读取缩略图</span>;
 }
 
+const appearance = installAppearance(window, document.documentElement);
+
 function App() {
+  const preferredTheme = useSyncExternalStore(appearance.subscribe, appearance.getSnapshot);
   const [options,setOptions]=useState<CaptureOptions>({displays:[],layoutEpoch:0,globalShortcutActive:false,preferredPreviewFps:2,clipboardCaptureId:null});
   const [region,setRegion]=useState<Rect>(initialRect);
   const [context,setContext]=useState('');
@@ -304,6 +308,17 @@ function App() {
         <button type="button" disabled={busy||!options.clipboardCaptureId} onClick={()=>void run(async()=>{
           await invoke('copy_latest_capture',{captureId:options.clipboardCaptureId});setStatus('本次截图已复制到剪贴板。');})}>复制本次截图</button>
         <CaptureControls disabled={busy} onSelection={setControlSelection} legacyStartup={legacyStartup}/>
+        <label className="appearance-choice">界面主题<select value={preferredTheme} onChange={event => {
+          try {
+            appearance.select(themePreference(event.target.value));
+          } catch {
+            setStatus('无法保存界面主题。请确认应用设置目录可写。');
+          }
+        }}>
+          <option value="system">跟随系统</option>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+        </select></label>
         <LegacySettingsMigration disabled={busy} beginContextReview={beginContextReview}
           canExportOriginal={!!asset} onExportOriginal={(source, format) => saveOriginalCopy(format, source)}
           beginReportLayoutReview={expected=>reportLayoutDraft.beginReview(expected,setReportLayout)}
