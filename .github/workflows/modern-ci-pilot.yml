@@ -1,0 +1,103 @@
+name: AITSnap Modern CI pilot
+
+on:
+  pull_request:
+    paths:
+      - 'modern/**'
+      - 'LICENSE'
+      - '.github/workflows/modern-ci-pilot.yml'
+  push:
+    branches: ['codex/ait-snap-modern-ci-pilot-20261204']
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '26.13.1'
+  NPM_VERSION: '11.20.0'
+  RUST_TOOLCHAIN: 1.97.1-x86_64-pc-windows-msvc
+  CARGO_HOME: ${{ runner.temp }}/snap-cargo
+  CARGO_TARGET_DIR: ${{ runner.temp }}/snap-target
+  NPM_CONFIG_CACHE: ${{ runner.temp }}/snap-npm
+  SNAP_CI_OUTPUT: ${{ runner.temp }}/snap-ci
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  pr-check:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Run frontend and Rust checks
+        shell: pwsh
+        run: ./modern/packaging/Invoke-ModernCI.ps1 -Mode Check
+
+  candidate:
+    if: github.event_name == 'push' && github.repository == 'JerrySkywalker/aitsnap'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Bind dependency cache to the run and both locks
+        id: inputs
+        shell: pwsh
+        env:
+          LOCK_HASH: ${{ hashFiles('modern/web/package-lock.json', 'modern/src-tauri/Cargo.lock') }}
+        run: |
+          if ($env:LOCK_HASH -cnotmatch '^[a-f0-9]{64}$') { throw 'Candidate locks are absent' }
+          "key=aitsnap-pilot-v1-$env:GITHUB_RUN_ID-$env:LOCK_HASH" >> $env:GITHUB_OUTPUT
+          "SNAP_CI_START=$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())" >> $env:GITHUB_ENV
+      - name: Restore public dependency inputs
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.inputs.outputs.key }}
+          path: |
+            ${{ env.NPM_CONFIG_CACHE }}/_cacache
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/index
+      - name: Build and verify the fixed Windows candidate offline
+        shell: pwsh
+        env:
+          SNAP_CI_CACHE_KEY: ${{ steps.inputs.outputs.key }}
+          SNAP_CI_CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
+        run: ./modern/packaging/Invoke-ModernCI.ps1 -Mode Candidate
+      - name: Retain candidate ZIP, SBOM, and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aitsnap-modern-candidate-${{ github.sha }}-a${{ github.run_attempt }}
+          path: ${{ env.SNAP_CI_OUTPUT }}/artifacts/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Save public inputs for the same-commit rerun
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.inputs.outputs.key }}
+          path: |
+            ${{ env.NPM_CONFIG_CACHE }}/_cacache
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/index
+      - name: Retain build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aitsnap-modern-logs-${{ github.sha }}-a${{ github.run_attempt }}
+          path: ${{ env.SNAP_CI_OUTPUT }}/logs/
+          retention-days: 14
+          if-no-files-found: warn
