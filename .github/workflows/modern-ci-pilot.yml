@@ -16,10 +16,6 @@ env:
   NODE_VERSION: '26.13.1'
   NPM_VERSION: '11.20.0'
   RUST_TOOLCHAIN: 1.97.1-x86_64-pc-windows-msvc
-  CARGO_HOME: ${{ runner.temp }}/snap-cargo
-  CARGO_TARGET_DIR: ${{ runner.temp }}/snap-target
-  NPM_CONFIG_CACHE: ${{ runner.temp }}/snap-npm
-  SNAP_CI_OUTPUT: ${{ runner.temp }}/snap-ci
   CARGO_INCREMENTAL: '0'
 
 jobs:
@@ -38,6 +34,11 @@ jobs:
           package-manager-cache: false
       - name: Run frontend and Rust checks
         shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}/snap-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/snap-target
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/snap-npm
+          SNAP_CI_OUTPUT: ${{ runner.temp }}/snap-ci
         run: ./modern/packaging/Invoke-ModernCI.ps1 -Mode Check
 
   candidate:
@@ -68,12 +69,16 @@ jobs:
         with:
           key: ${{ steps.inputs.outputs.key }}
           path: |
-            ${{ env.NPM_CONFIG_CACHE }}/_cacache
-            ${{ env.CARGO_HOME }}/registry/cache
-            ${{ env.CARGO_HOME }}/registry/index
+            ${{ runner.temp }}/snap-npm/_cacache
+            ${{ runner.temp }}/snap-cargo/registry/cache
+            ${{ runner.temp }}/snap-cargo/registry/index
       - name: Build and verify the fixed Windows candidate offline
         shell: pwsh
         env:
+          CARGO_HOME: ${{ runner.temp }}/snap-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/snap-target
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/snap-npm
+          SNAP_CI_OUTPUT: ${{ runner.temp }}/snap-ci
           SNAP_CI_CACHE_KEY: ${{ steps.inputs.outputs.key }}
           SNAP_CI_CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
         run: ./modern/packaging/Invoke-ModernCI.ps1 -Mode Candidate
@@ -81,7 +86,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aitsnap-modern-candidate-${{ github.sha }}-a${{ github.run_attempt }}
-          path: ${{ env.SNAP_CI_OUTPUT }}/artifacts/
+          path: ${{ runner.temp }}/snap-ci/artifacts/
           retention-days: 14
           if-no-files-found: error
       - name: Save public inputs for the same-commit rerun
@@ -90,14 +95,14 @@ jobs:
         with:
           key: ${{ steps.inputs.outputs.key }}
           path: |
-            ${{ env.NPM_CONFIG_CACHE }}/_cacache
-            ${{ env.CARGO_HOME }}/registry/cache
-            ${{ env.CARGO_HOME }}/registry/index
+            ${{ runner.temp }}/snap-npm/_cacache
+            ${{ runner.temp }}/snap-cargo/registry/cache
+            ${{ runner.temp }}/snap-cargo/registry/index
       - name: Retain build logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aitsnap-modern-logs-${{ github.sha }}-a${{ github.run_attempt }}
-          path: ${{ env.SNAP_CI_OUTPUT }}/logs/
+          path: ${{ runner.temp }}/snap-ci/logs/
           retention-days: 14
           if-no-files-found: warn
