@@ -130,7 +130,7 @@ $receipt = [ordered]@{
     image = $env:ImageOS; imageVersion = $env:ImageVersion; target = $target
     node = $node; npm = $npm; rust = $rust[0]
     npmLockSha256 = $npmHash; cargoLockSha256 = $cargoHash
-    cacheKey = $env:SNAP_CI_CACHE_KEY; cacheHit = $cacheHit; dependencyMilliseconds = $dependencyMs
+    cacheProfile = $env:SNAP_CI_CACHE_PROFILE; cacheKey = $env:SNAP_CI_CACHE_KEY; cacheHit = $cacheHit; dependencyMilliseconds = $dependencyMs
     cacheRestoreThroughPackagingMilliseconds = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - [long]$env:SNAP_CI_START
     scriptMilliseconds = $timer.ElapsedMilliseconds; stepsMilliseconds = $timings
     sbomComponents = $sbom.components.Count; licenseGroups = $licenses.Count; payload = $payloadProof
@@ -141,3 +141,4 @@ Get-ChildItem -LiteralPath $artifacts -File | Sort-Object Name |
     ForEach-Object { "$(Hash $_.FullName)  $($_.Name)" } |
     Set-Content -LiteralPath (Join-Path $artifacts 'SHA256SUMS.txt') -Encoding utf8
 Write-Output "Candidate $source verified. Cache hit $cacheHit. Archive $(Hash $archive)."
+Write-Output ("CI measurement: profile={0} cache-hit={1} dependency-ms={2} cache-and-build-ms={3}" -f $receipt.cacheProfile, $receipt.cacheHit, $receipt.dependencyMilliseconds, $receipt.cacheRestoreThroughPackagingMilliseconds)
