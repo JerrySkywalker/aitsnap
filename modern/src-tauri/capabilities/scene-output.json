@@ -1,0 +1,11 @@
+{
+  "identifier": "modern-scene-output",
+  "description": "Read the current consented scene preview in the bundled output window.",
+  "windows": [
+    "scene-output-*"
+  ],
+  "permissions": [
+    "snap-scene-output"
+  ],
+  "local": true
+}
