@@ -16,7 +16,7 @@
 | AS02 | G00 | HOLD | 需 Owner 明确授权：会话、独占时间窗、合成根、允许窗口/热键、捕获与剪贴板范围。已聚合为单次申请（见 RECEIPTS/G00.md），未获批准前不执行任何真实桌面/热键/捕获/剪贴板动作。 |
 | AS03 | G01 | PARTIAL | 已用候选包 `aitsnap-legacy-import.exe` 真实进程完成归档选择→导入→场景绑定→渲染；篡改/不支持 schema 均 fail closed 且不生成目标；GUI 对话框与预览回显未执行（需 AS02）。 |
 | AS04 | G01 | PARTIAL | 独立进程 `--inspect` 冷读回 exit 0；原件哈希前后不变；外部 .NET 采样的四象限像素与合成图一致（40×30 渲染）。应用自然关闭后的冷读回未执行。 |
-| AS05 | G02 | PARTIAL | v1 日报作业与 `daily-targets-v1` 索引已由真实进程归档：ASCII 键按旧规则复核 1/1、dispatch 禁用；错误键与被篡改索引均拒绝。GUI 显式确认与真实入队一次未执行。 |
+| AS05 | G02 | PARTIAL | v1 日报作业与 `daily-targets-v1` 索引已由真实进程归档：ASCII 键按旧规则复核 1/1、dispatch 禁用；错误键与被篡改索引均拒绝。重复批次选择亦拒绝。GUI 显式确认与真实入队一次未执行。 |
 | AS06 | G02 | PARTIAL | report_queue 20 项确定性测试通过（重启保持、取消不可执行、未知不重放）；应用退出/重开的运行期观察未执行。 |
 | AS07 | G03 | NOT_RUN | 需实际 OS 注册与冲突；hotkey 逻辑单元测试可离线跑。 |
 | AS08 | G03 | NOT_RUN | 需获准合成窗口 ROI 与剪贴板范围。 |
