@@ -1,0 +1,176 @@
+{
+  "id": "AITSNAP-MODERN-ENGINEERING-QUALIFICATION-001",
+  "product": "AITSnap Modern",
+  "state": "PLAN_ONLY_AWAITING_OWNER_ACTIVATION",
+  "baseline": {
+    "main": "83547138a0bdc8983cc4e4d8bea5688a706ff0b9"
+  },
+  "goal": "Close applicable Q0-Q2 engineering qualification; preserve historical and release scope",
+  "budget": {
+    "planned_hours": 4,
+    "reserve_hours": 1,
+    "hard_cap_hours": 5,
+    "protected_final_hours": 0.5
+  },
+  "execution": {
+    "owner_manual_start": true,
+    "explicit_native_scene_admission": true,
+    "max_active_subagents": 2,
+    "default_subagents": 0,
+    "one_writer_per_repo": true,
+    "native_desktop_exclusive_across_projects": true,
+    "automatic_recovery": false,
+    "plan_merge_starts_execution": false,
+    "external_wait_logged_separately": true
+  },
+  "permissions": {
+    "product_scoped_repair": true,
+    "shared_library_writes": false,
+    "create_vm": false,
+    "change_system_or_network": false,
+    "enterprise_real_data_or_services": false,
+    "new_general_ci": false,
+    "formal_release": false,
+    "merge_requires_owner_review": true
+  },
+  "goals": [
+    {
+      "id": "G00",
+      "planned_hours": 0.5,
+      "depends_on": [],
+      "name": "基线与场次准入",
+      "scope": "固定包/PE、输入与原合同条款；核对有效 CI、Q0 及缺失证据；提交一次桌面及捕获/热键授权申请。"
+    },
+    {
+      "id": "G01",
+      "planned_hours": 0.75,
+      "depends_on": [
+        "G00"
+      ],
+      "name": "归档与场景",
+      "scope": "原生选择、预览、应用，独立新进程冷读回；原件、附件和像素核验；错误/篡改输入拒绝。"
+    },
+    {
+      "id": "G02",
+      "planned_hours": 0.75,
+      "depends_on": [
+        "G00",
+        "G01"
+      ],
+      "name": "日报任务",
+      "scope": "合成日期与目标绑定、显式确认、真实入队、重复拒绝、冷启动恢复、取消；不调用真实 Office。"
+    },
+    {
+      "id": "G03",
+      "planned_hours": 1,
+      "depends_on": [
+        "G00"
+      ],
+      "name": "热键与受控捕获",
+      "scope": "实际注册、冲突、修改/回滚、触发、释放；捕获仅限明确获准的合成窗口区域，确认前零采集/复制；目标失效拒绝。"
+    },
+    {
+      "id": "G04",
+      "planned_hours": 0.5,
+      "depends_on": [
+        "G00"
+      ],
+      "name": "生命周期及定向修复",
+      "scope": "自然退出、受管任务/热键清退、原件/状态复核；实测缺陷按预算最小修复、增量重包和回归。"
+    },
+    {
+      "id": "G05",
+      "planned_hours": 0.5,
+      "depends_on": [],
+      "name": "资格复核与封存",
+      "scope": "逐项收集 G00–G04 终态，独立检查准确 Q0–Q2 证据，记录 HOLD 和最小下一步，提交单仓 Draft PR。",
+      "finalizer": true,
+      "collect_terminal_dispositions_from": [
+        "G00",
+        "G01",
+        "G02",
+        "G03",
+        "G04"
+      ],
+      "run_after_pass_or_hold": true
+    }
+  ],
+  "cases": [
+    {
+      "id": "AS01",
+      "gate": "G00",
+      "acceptance": "Q0 精确 R26 Setup/Portable/PE、源码/锁、公开依赖、SBOM/许可证、可复现输入和适用构建证据；缺工件先恢复准确字节或受影响重包。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS02",
+      "gate": "G00",
+      "acceptance": "真实桌面授权：指定会话、独占窗口、合成根、允许的窗口及热键，捕获/剪贴板另明确范围。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS03",
+      "gate": "G01",
+      "acceptance": "原生归档选择→预览→应用；正确归档 ID、设置、场景与来源绑定；拒绝不支持或被修改的输入。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS04",
+      "gate": "G01",
+      "acceptance": "自然关闭后不同进程冷读回；归档/附件原件哈希不变，独立像素和源绑定比对。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS05",
+      "gate": "G02",
+      "acceptance": "旧日报合成目标、日期和来源正确；明确确认后真实任务入队一次；拒绝重复和错误来源。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS06",
+      "gate": "G02",
+      "acceptance": "退出/重开保持队列；取消后不能执行，失败/未知状态不自动重放；无真实 Word/Office 文件。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS07",
+      "gate": "G03",
+      "acceptance": "实际 OS 注册、合成冲突、动态配置事务、失败回滚、暂停、实际触发、解绑与释放。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS08",
+      "gate": "G03",
+      "acceptance": "获准自有合成窗口内实际 ROI 与独立像素 oracle；确认前零采集；剪贴板仅明确批准的合成内容；失去目标/授权拒绝。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS09",
+      "gate": "G04",
+      "acceptance": "自然退出码及所属进程/热键清退；受控异常、恢复及原件完整按适用合同独立记录。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS10",
+      "gate": "G04",
+      "acceptance": "仅针对真实缺陷修复；保持默认工作台动作、采集同意、日报 opt-in 与公开/Legacy 边界。",
+      "state": "NOT_RUN"
+    },
+    {
+      "id": "AS11",
+      "gate": "G05",
+      "acceptance": "M1–M5/Modern 与旧资格交叉表，逐项列历史有效、当期实测、待证和适用的外部项；独立审查和准确候选登记。",
+      "state": "NOT_RUN"
+    }
+  ],
+  "qualification": {
+    "Q0": "PARTIAL",
+    "Q1": "PARTIAL",
+    "Q2": "HOLD",
+    "Q3": "HOLD",
+    "Q4": "HOLD",
+    "promotion_requires_all_applicable_Q0_Q2": true,
+    "independent_review_required": true
+  },
+  "next_stage": "STOP_AND_OWNER_REVIEW"
+}
