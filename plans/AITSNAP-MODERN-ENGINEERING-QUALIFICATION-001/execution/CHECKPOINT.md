@@ -38,6 +38,8 @@
 
 ## 已执行验证（精确源码，离线）
 
+- 同源重建可复现性：字节数一致（11,846,656），SHA-256 不同，仅 24 字节元数据差异（时间戳/GUID）→ 功能等价、非逐字节可复现。
+
 - 前端：`npm run build` PASS；`node --test` 24/24 PASS。
 - 工作区：`cargo check --workspace --all-targets --features aitsnap-project-core/legacy-import` PASS。
 - 核心库：32/32 PASS；集成：76/76 PASS（8 二进制）；热键逻辑：12 PASS / 1 ignored；应用单元：59 PASS / 5 ignored（含 4 个合成子进程入口与 1 个 OS 热键用例，均按设计 ignore）。
