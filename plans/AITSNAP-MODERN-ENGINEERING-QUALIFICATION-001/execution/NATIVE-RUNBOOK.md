@@ -61,3 +61,43 @@ $root='C:/Dev/_snap-qual/synthetic-<date>'
 ## 7. 结果登记
 
 每项在对应 `RECEIPTS/G0x.md` 记录：工件绑定、步骤、原生对话框原文、资产数变化、退出码、哈希、像素采样、时间戳；未执行项保持 NOT_RUN。
+## 8. 监督补证场次（需 Owner 新确认）
+
+前置：合成根 `C:/Dev/_snap-qual/synthetic-20261206`；错误清单夹具 `C:/Dev/_snap-qual/wrong-batch/`（`tampered-batch.json` 摘要被改、`other-batch.json` 未在导入回执）；helper：`hold-f14.ps1`、`synthetic-window-brief.ps1`（非 TopMost、12 秒自动关闭）。应用窗口最小化。
+
+### 8.1 AS05 重复入队 + 错误旧批次清单
+
+1. Word 报告：先选中归档资产（`Legacy batch batch-fixture / region1 · 64 × 48`）→「添加原图」。
+2. 填标题 → 勾选「使用每日报告目标」→ 勾选「使用归档原图的旧批次日期」→「核对截图根目录并使用旧版自动日报」→ 选**正确** `legacy/batch.json` → 原生确认 → 入队（记录队列文件）。
+3. 立即再次以**同一原图、同一目标**入队：期望按钮 disabled 或**显式拒绝**，且队列文件数不增。
+4. 错误清单：再次核对 → 选 `wrong-batch/tampered-batch.json` → 期望**显式错误**（不得仅按钮禁用、不得入队）。
+5. 再选 `wrong-batch/other-batch.json`（未在回执）→ 期望显式拒绝。
+6. 读回：`report-queue/*.json` 数量与内容、状态文本、`WINWORD` 计数（必须 0）。
+
+### 8.2 AS07 F14 占用下的动态修改
+
+1. 启动后确认保存组 `Ctrl+Alt+Shift+F13 · 已注册`；运行 `hold-f14.ps1` 占用 F14（读 `hk-f14.txt` 为 True）。
+2. 将保存组热键改为 `Ctrl+Alt+Shift+F14` → 保存：期望失败（`按键已被占用（Win32 1409）`），且 F13 仍 `已注册`、配置值仍 F13。
+3. 结束 helper 释放 F14 → 再次保存 F14：期望成功，F14 `已注册`。
+4. 探测 F13 已释放：外部 `RegisterHotKey(Ctrl+Alt+Shift+F13)` 成功。
+5. 读回：fieldset 文本、状态、外部注册探测结果。
+
+### 8.3 AS08 确认过程中目标/授权失效
+
+1. 运行 `synthetic-window-brief.ps1`（12 秒后自动关闭），期间按组热键弹出「确认批次截取」。
+2. 在确认框保持打开时关闭合成窗口（或等其自动关闭）→ 点「是」。
+3. 记录实际：若产品按区域采集（无窗口绑定）则记录“未拒绝/区域授权模型”；若拒绝则记录错误文本。**禁止**在无合成窗口覆盖时采集。
+4. 授权失效替代：确认框打开时尝试「暂停全局热键」（若模态不可达，记录不可达）。
+
+### 8.4 AS09 第二实例隔离
+
+1. 启动第一实例（最小化），记录原件哈希（`capture-1.png` 等）与 `report-queue` 文件哈希。
+2. 以另一 workspace 启动第二实例（默认 WebView2 数据目录）：记录 exit code 与 stderr（预期 0x8007139F / exit 101）。
+3. 检查第一实例：CDP 可达、`主热键 · 已注册`；原件与队列哈希不变。
+4. 关闭全部 → 单实例再启动成功。
+5. 结论：若完全隔离 → 建议延期，不做多实例架构改造。
+
+### 8.5 重启后主题与场景读回
+
+1. 应用旧深色主题（`应用旧版深色主题`）→ 保存场景 `QA-scene-*`。
+2. 自然关闭 → 重启同 workspace（最小化）→ CDP 读取 `html[data-theme]` 与「已保存场景」列表，确认 dark 与场景版本存在。
