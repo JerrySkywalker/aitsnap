@@ -2,7 +2,7 @@
 
 状态：**FINALIZED_WITH_HOLDS**（无工程晋级，无发行，无合并）
 精确提交：`f85490f81cf4e7f1b9a059b7213ccfcc3dca35b8`；执行分支 `qualification/aitsnap-modern-engineering-001-exec`
-原生场次：2026-12-06 17:35–18:35（Owner 批准 AS02）
+原生场次：2026-12-06 17:35–17:56（Owner 批准 AS02）
 
 ## 一、Gate 终态
 
@@ -43,7 +43,7 @@
 
 | 项 | 人时 |
 | --- | ---: |
-| 已用 | 见 BUDGET.md（约 2.6） |
+| 已用 | 见 BUDGET.md（约 1.6） |
 | 计划 / 预留 / 硬上限 | 4 / 1 / 5 |
 | 最终复核保留 | **0.5（未动用）** |
 

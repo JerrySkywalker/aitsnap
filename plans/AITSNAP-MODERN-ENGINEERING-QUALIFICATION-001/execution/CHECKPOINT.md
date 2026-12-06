@@ -2,7 +2,7 @@
 
 状态：EXECUTING（G00–G04 原生场次已完成；G05 待封存与复核）
 自动化恢复：false（AUTOMATIC_RECOVERY=false）
-更新：2026-12-06 18:40（本地 Asia/Shanghai）
+更新：2026-12-06 18:02（本地 Asia/Shanghai；原生场次 17:35–17:56）
 
 ## 精确标识
 
