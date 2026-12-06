@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/aitsnap.svg" width="96" height="96" alt="AITSnap"></p>
+
 # AITSnap
 
 [中文说明](README.zh-CN.md)

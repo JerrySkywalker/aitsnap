@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/aitsnap.svg" width="96" height="96" alt="AITSnap"></p>
+
 # AITSnap 中文说明
 
 **Modern 开发基线。** [Windows Modern 源码与构建](modern/README.md) 独立于既有 Qt 发行（含 v0.10.1）。归档迁移、旧日报、动态全局热键、Office、物理显示器与目标系统原生资格仍待核验。请使用独立合成工作区。截屏和实时预览必须经原生确认，默认全局热键仅打开工作台；采集热键组和日报提示须显式配置，执行仍需确认。维护时查阅[架构图](docs/ARCHITECTURE-INDEX.md)和[验收矩阵](docs/requirements/ACCEPTANCE-MATRIX.md)。
@@ -67,3 +69,12 @@ Qt 5 Legacy x64 候选通过 `QT5_ROOT` 指定 Qt 5.15 MSVC x64 套件，使用
 ## 架构与开发计划
 
 参见[架构文档索引](docs/ARCHITECTURE-INDEX.md)、[AITSnap V1 Goal Train](plans/AITSNAP-V1-GOAL-TRAIN-001/PROGRAM.md)和[本地执行交接](plans/AITSNAP-V1-GOAL-TRAIN-001/OWNER-HANDOFF.md)。这些文件仅代表批准的实施计划，不代表产品功能已实现或 Windows 7 已通过原生验收。
+
+
+## 当前状态
+
+工程候选：Qt 6 主线与 Qt 5.15 Windows 7 历史路线并行保留，公开仓的 React/Tauri Modern 候选已合入主线。**Modern 是独立附加路线，不替代 Qt。** 原生归档迁移、旧日报回放、动态全局热键、Office 与物理显示器验收仍待完成。**非正式发行，未签名。**
+
+## 许可证
+
+本仓为 Apache-2.0 公开项目，第三方组件与许可见仓库内相关清单。仅包含合成夹具；不含真实 AIT 指令载荷或组织专属试验材料。
