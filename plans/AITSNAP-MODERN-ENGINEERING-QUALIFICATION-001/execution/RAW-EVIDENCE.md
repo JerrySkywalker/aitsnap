@@ -54,3 +54,13 @@ Start-Process "...\uninstall.exe" -ArgumentList '/S' -Wait
 | 重启读回 | 主题与场景读回 | HOLD（需新场次） |
 
 原生场次申请已于 2026-12-06 19:45 提交（约 30 分钟、合成根与自有窗口、F13/F14、仅合成窗口捕获、无 Word），等待 Owner 明确确认；未获确认前不执行任何桌面动作。
+## 5. 补证场次结果（2026-12-06 20:40–20:55，Owner 批准）
+
+| 项 | 机器读数 |
+| --- | --- |
+| AS05 重复入队 | 作业 `f8182682…`（876 B，target `AITSnap-20240101-200102000.docx`）入队后，重新添加原图并再次核对 → 状态文本 **`settle the previous report for this date before queuing another`**；`*.queued.json` 数量不变（5） |
+| AS07 冲突失败 | 外部占 F14（`hk-f14.txt=True`）→ 保存 F14：**`保存主热键按键组合已被占用（Win32 1409）。原设置已保留。`**；外部 `RegisterHotKey(F13)=False`（仍被占用） |
+| AS07 切换成功 | 释放 F14 后保存：fieldset `Ctrl+Alt+Shift+F14 · 已注册`；外部 `RegisterHotKey(F13)=True`、`RegisterHotKey(F14)=False` |
+| AS09 隔离 | 第二实例 exit **101**，stderr `WebView2 error: HRESULT(0x8007139F)`；第一实例 CDP 正常；原件 `0e746d35…4332` 不变；队列文件哈希集合前后一致 |
+| 重启读回 | CDP `document.documentElement.dataset.theme` = **dark**（跨多次重启）；场景版本选择控件未定位（未取到列表） |
+| 异常观察 | 活动作业重复被拒后 `取消排队` 禁用、无确认框；重启后作业仍 `排队中`；重启实例未枚举到可见窗口（无崩溃事件日志） |
