@@ -40,7 +40,7 @@
 
 - 前端：`npm run build` PASS；`node --test` 24/24 PASS。
 - 工作区：`cargo check --workspace --all-targets --features aitsnap-project-core/legacy-import` PASS。
-- 核心库：32/32 PASS；集成：76/76 PASS（8 二进制）；热键逻辑：12 PASS / 1 ignored。
+- 核心库：32/32 PASS；集成：76/76 PASS（8 二进制）；热键逻辑：12 PASS / 1 ignored；应用单元：59 PASS / 5 ignored（含 4 个合成子进程入口与 1 个 OS 热键用例，均按设计 ignore）。
 - 重包：`aitsnap-modern.exe` `dc0c0bec…`；Portable ZIP `a227862f…`；NSIS Setup `18e4c717…`；SBOM 263 组件。
 
 ## 下一步

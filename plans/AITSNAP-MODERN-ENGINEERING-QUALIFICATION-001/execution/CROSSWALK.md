@@ -22,7 +22,7 @@
 | AS08 | G03 | NOT_RUN | 需获准合成窗口 ROI 与剪贴板范围。 |
 | AS09 | G04 | NOT_RUN | 需自然退出与清退观察。 |
 | AS10 | G04 | NOT_RUN | 仅在实测缺陷时修复。 |
-| AS11 | G05 | NOT_RUN | 终态收集与 Draft PR。 |
+| AS11 | G05 | COMPLETE（终态收集） | M1–M5 交叉表、Q0–Q2 判定、HOLD 与最小下一步已记录；执行 Draft PR #59 已提交，待 Supervisor 独立复核。 |
 
 ## 关键同一性事实
 
