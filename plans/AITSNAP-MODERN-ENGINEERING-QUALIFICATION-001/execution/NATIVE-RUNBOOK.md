@@ -100,4 +100,8 @@ $root='C:/Dev/_snap-qual/synthetic-<date>'
 ### 8.5 重启后主题与场景读回
 
 1. 应用旧深色主题（`应用旧版深色主题`）→ 保存场景 `QA-scene-*`。
-2. 自然关闭 → 重启同 workspace（最小化）→ CDP 读取 `html[data-theme]` 与「已保存场景」列表，确认 dark 与场景版本存在。
+2. 自然关闭 → 重启同 workspace（最小化）。
+3. CDP 读取：
+   - 主题：`document.documentElement.dataset.theme`（应为 `dark`）；
+   - 场景：场景面板中包含文本「已保存场景」的 `label` 内的 `select`，读取其 `option` 值/文本（应包含已保存版本，如 `QA-scene-20261206`）。**注意**：不要读取「画布背景」的 select（其值为 transparent/solid）。
+4. 可选：点击「载入场景版本」并核对画布 40×30 / crop 32×24 与保存 JSON 一致。
