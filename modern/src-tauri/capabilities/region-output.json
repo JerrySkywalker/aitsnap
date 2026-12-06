@@ -1,0 +1,11 @@
+{
+  "identifier": "modern-region-output",
+  "description": "Read only the currently authorized physical region in its bundled viewer.",
+  "windows": [
+    "region-output"
+  ],
+  "permissions": [
+    "snap-region-output"
+  ],
+  "local": true
+}

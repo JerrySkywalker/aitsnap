@@ -1,0 +1,55 @@
+name: AITSnap Modern CI pilot
+
+on:
+  pull_request:
+    paths:
+      - 'modern/**'
+      - 'LICENSE'
+      - '.github/workflows/modern-ci-pilot.yml'
+  push:
+    branches: ['codex/ait-snap-modern-ci-pilot-20261204']
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '26.13.1'
+  NPM_VERSION: '11.20.0'
+  RUST_TOOLCHAIN: 1.97.1-x86_64-pc-windows-msvc
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  pr-check:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Run frontend and Rust checks
+        shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}/snap-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/snap-target
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/snap-npm
+          SNAP_CI_OUTPUT: ${{ runner.temp }}/snap-ci
+        run: ./modern/packaging/Invoke-ModernCI.ps1 -Mode Check
+
+  candidate-cold:
+    if: github.event_name == 'push' && github.repository == 'JerrySkywalker/aitsnap'
+    uses: ./.github/workflows/modern-ci-candidate.yml
+    with:
+      cache-profile: cold
+
+  candidate-warm:
+    needs: candidate-cold
+    if: github.event_name == 'push' && github.repository == 'JerrySkywalker/aitsnap'
+    uses: ./.github/workflows/modern-ci-candidate.yml
+    with:
+      cache-profile: warm
