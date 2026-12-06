@@ -62,3 +62,4 @@
 - 未发布、未签名、未部署、未修改 q3/q4 或其他产品。
 - AUTOMATIC_RECOVERY=false；无真实证据不写工程 PASS。
 - 独立只读复核由 Supervisor 在网页端完成（同一执行模型不代替独立复核）。
+- 执行 Draft PR：**#59**（`qualification/aitsnap-modern-engineering-001-exec` → `main`，draft，未合并、未发行）。

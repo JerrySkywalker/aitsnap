@@ -15,6 +15,7 @@
 | 本地执行分支 | `qualification/aitsnap-modern-engineering-001-exec` |
 | 本地工作树 | `C:/Dev/src/aitsnap-qual-001`（独立 worktree；主树 `C:/Dev/src/aitsnap` 未改动） |
 | origin | `https://github.com/JerrySkywalker/aitsnap.git`（fetch 经本机 127.0.0.1:7890 代理） |
+| 执行 Draft PR | **#59** `https://github.com/JerrySkywalker/aitsnap/pull/59`（draft，不自动合并） |
 
 ## Gate 状态
 
