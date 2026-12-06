@@ -1,6 +1,6 @@
 # G05 资格复核与封存
 
-状态：**FINALIZED_WITH_HOLDS**（无工程晋级，无发行，无合并）
+状态：**REVIEW_PENDING**（晋级建议已提交，等待独立复核；未合并、未发行；本地不自行宣布晋级）
 精确提交：`f85490f81cf4e7f1b9a059b7213ccfcc3dca35b8`；执行分支 `qualification/aitsnap-modern-engineering-001-exec`
 原生场次：2026-12-06 17:35–17:56（Owner 批准 AS02）
 
@@ -8,7 +8,7 @@
 
 | Gate | 状态 | 依据 |
 | --- | --- | --- |
-| G00 | PARTIAL | AS01 完成（源码/锁/依赖/许可证/SBOM/固定输入/CI/同源重包/可复现性）；R26 原始字节 EXTERNAL_HOLD；AS02 已批准 |
+| G00 | PASS（本轮候选） | AS01 完成（源码/锁/依赖/许可证/SBOM/固定输入/CI/同源重包/可复现性）；AS02 已批准并执行；R26 原始字节 EXTERNAL_HOLD |
 | G01 | PASS | Portable GUI 归档发现→预览（来源 SHA 一致）→主题应用；场景模板→原生确认→草稿（40×30/crop 32×24）→另存；独立进程冷读回；原件不变；篡改拒绝。Setup 绑定预览通过 |
 | G02 | PASS | AS05 PASS（Modern 每日目标 + 旧版归档旧批次日期 2024-01-01 路径）；AS06 PASS（失败注入可重试、不自动重放、WINWORD 0） |
 | G03 | PASS | 主热键+保存组动态配置、冲突 1409、暂停、确认前零采集、ROI 像素、剪贴板确认与范围、释放 |
