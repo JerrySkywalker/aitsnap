@@ -1,6 +1,9 @@
 # G05 资格复核与封存
 
-状态：**REVIEW_PENDING**（晋级建议已提交，等待独立复核；未合并、未发行；本地不自行宣布晋级）
+状态：**FINALIZED_WITH_HOLDS**
+INDEPENDENT_REVIEW=COMPLETE_WITH_HOLDS
+AUTOMATIC_RECOVERY=false
+监督已核验 HEAD `83809cc192d8eef9340db2136cfb164f0f247a7d` 与 15/15 证据哈希一致；本报告为最终收口，不再执行桌面、构建、测试或修复。
 精确提交：`f85490f81cf4e7f1b9a059b7213ccfcc3dca35b8`；执行分支 `qualification/aitsnap-modern-engineering-001-exec`
 原生场次：2026-12-06 17:35–17:56（Owner 批准 AS02）
 
@@ -19,13 +22,13 @@
 
 | 级别 | 判定 | 说明 |
 | --- | --- | --- |
-| Q0 | PASS（本轮候选）/ EXTERNAL_HOLD（R26） | 同一性/输入/锁/许可证/SBOM/重包完成；同源重建非逐字节可复现（24 字节元数据差异已记录）；R26 原始字节按 Owner 决定保持 EXTERNAL_HOLD，不参与本轮候选同一性。 |
+| Q0 | **PASS（新候选）** | 同一性/输入/锁/许可证/SBOM/重包完成；同源重建非逐字节可复现（24 字节元数据差异已记录）；R26 原始字节保持 EXTERNAL_HOLD，不参与新候选同一性。 |
 | Q1 | PASS（适用） | 精确源码上：前端 24、核心库 32、集成 76、热键逻辑 12、应用单元 59 全通过；未运行会触碰真实桌面的 capture-core 合成窗口/剪贴板测试（其行为已由 Q2 原生场次覆盖）。 |
-| Q2 | PARTIAL | AS03/AS04/AS06/AS07/AS09 原生闭环；AS05 重复入队 PASS 但错误旧批次清单 HOLD；AS08 目标失效场景因安全约束 HOLD；真实 Word/Win7/混合 DPI 为外部范围。 |
-| Q3 | HOLD | M1–M5 人工验收未由本专项执行。 |
-| Q4 | HOLD | 未发布/签名/部署；Win7/干净机不在本专项。 |
+| Q2 | **HOLD** | AS04 关闭；AS05/AS06/AS08 保留 PARTIAL；AS09 第二实例异常延期；真实 Word/Win7/混合 DPI 为外部范围。 |
+| Q3 | HOLD（保持原状） | M1–M5 人工验收未由本专项执行。 |
+| Q4 | HOLD（保持原状） | 未发布/签名/部署；Win7/干净机不在本专项。 |
 
-**晋级建议**：Q0/Q1 与 Q2 主体已闭环，但 AS05 错误清单与 AS08 目标失效仍为明确 HOLD（见第七节），**不提出晋级**；待监督判定是否接受或另定场次。
+**最终判定（监督）**：Q0 PASS（新候选）、Q1 PASS、Q2 HOLD、Q3/Q4 保持原状。AS04 关闭；AS05/AS06/AS08 保留 PARTIAL；AS09 第二实例异常延期；R26 保持 EXTERNAL_HOLD。**本专项到此结束**，不合并、不发行。
 
 ## 三、M1–M5 与旧资格交叉表（AS11）
 

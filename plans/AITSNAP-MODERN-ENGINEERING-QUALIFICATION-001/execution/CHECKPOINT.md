@@ -1,6 +1,6 @@
 # 执行 CHECKPOINT — AITSNAP-MODERN-ENGINEERING-QUALIFICATION-001
 
-状态：EXECUTING（G00–G04 原生场次已完成；G05 待封存与复核）
+状态：**FINALIZED_WITH_HOLDS**（INDEPENDENT_REVIEW=COMPLETE_WITH_HOLDS；AUTOMATIC_RECOVERY=false）
 自动化恢复：false（AUTOMATIC_RECOVERY=false）
 更新：2026-12-06 18:02（本地 Asia/Shanghai；原生场次 17:35–17:56）
 
@@ -21,10 +21,10 @@
 | --- | --- | --- |
 | G00 | PASS（本轮候选） | AS01 同一性/输入/重包/可复现性完成；AS02 已批准并执行；R26 原始字节 EXTERNAL_HOLD（Owner 决定） |
 | G01 | PASS（Portable）/ PASS（Setup 预览） | GUI 归档预览/应用、场景草稿+另存、冷读回、相位像素、篡改拒绝 |
-| G02 | PASS | AS05 双路径（Modern 每日目标 + 旧版归档 2024-01-01）与 AS06 失败注入/不重放均通过；全程无 Word |
-| G03 | PASS | 主热键+保存组注册、冲突 1409、暂停、确认前零采集、剪贴板、释放 |
-| G04 | PASS（生命周期） | 自然退出 0、清退、原件完整；并发第二实例崩溃记录为限制；零代码改动 |
-| G05 | IN_PROGRESS | 终态收集、M1–M5 交叉表、预算与封存 |
+| G02 | PARTIAL（监督终态） | AS05/AS06 保留 PARTIAL；入队/重复拒绝/失败不重放已实测，错误清单因原生对话框不可枚举未完成 |
+| G03 | PARTIAL（监督终态） | AS07 PASS；AS08 主体 PASS，目标失效/托盘暂停因模态不可枚举保留 PARTIAL |
+| G04 | PASS（AS09 第二实例异常延期） | 自然退出 0、清退、原件完整；并发第二实例崩溃隔离并延期；零代码改动 |
+| G05 | COMPLETE（FINALIZED_WITH_HOLDS） | 终态收集、M1–M5 交叉表、预算与封存；监督终审 Q0 PASS/Q1 PASS/Q2 HOLD |
 
 ## 监督补证（第 11 轮）
 
