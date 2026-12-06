@@ -1,65 +1,65 @@
 # G05 资格复核与封存
 
 状态：**FINALIZED_WITH_HOLDS**（无工程晋级，无发行，无合并）
-精确提交：`f85490f81cf4e7f1b9a059b7213ccfcc3dca35b8`
-日期：2026-12-06（本地，Asia/Shanghai）
+精确提交：`f85490f81cf4e7f1b9a059b7213ccfcc3dca35b8`；执行分支 `qualification/aitsnap-modern-engineering-001-exec`
+原生场次：2026-12-06 17:35–18:35（Owner 批准 AS02）
 
 ## 一、Gate 终态
 
 | Gate | 状态 | 依据 |
 | --- | --- | --- |
-| G00 | PARTIAL | AS01：源码/锁/公开依赖/许可证/SBOM/固定输入/CI 已核并完成同源重包；R26 精确字节不可得 → EXTERNAL_HOLD。AS02：授权申请已提交，未获批准。 |
-| G01 | PARTIAL（离线 + headless 真实进程）/ GUI NOT_RUN | legacy_import 12、scenes 6 通过；候选 importer 完成导入→独立进程 inspect→render，四象限像素 oracle 一致，篡改与 schema7 拒绝且不生成目标；GUI 选择/预览/应用未执行。 |
-| G02 | PARTIAL（离线 + headless 真实进程）/ GUI NOT_RUN | report_queue 20 项通过；v1 日报作业与 daily-targets 索引归档，ASCII 键复核 1/1、dispatch 禁用，错误键/篡改拒绝；真实入队与 GUI 确认未执行。 |
-| G03 | PARTIAL（离线）/ 原生 NOT_RUN | hotkey 12 项通过（1 项 OS 注册按设计 ignored）；无任何真实热键/捕获/剪贴板动作。 |
-| G04 | NOT_RUN | 未运行原生进程；未发现可复现缺陷，故无代码修改、无增量重包需求。 |
-| G05 | COMPLETE（终态收集） | 本文件 + CROSSWALK + ARTIFACTS + 各 Gate 回执。 |
+| G00 | PARTIAL | AS01 完成（源码/锁/依赖/许可证/SBOM/固定输入/CI/同源重包/可复现性）；R26 原始字节 EXTERNAL_HOLD；AS02 已批准 |
+| G01 | PASS | Portable GUI 归档发现→预览（来源 SHA 一致）→主题应用；场景模板→原生确认→草稿（40×30/crop 32×24）→另存；独立进程冷读回；原件不变；篡改拒绝。Setup 绑定预览通过 |
+| G02 | PARTIAL | 原生入队一次（目标/日期/来源绑定）、重启保持、确认取消且不可执行、无 Word；重复目标原生负例未做 |
+| G03 | PASS | 主热键+保存组动态配置、冲突 1409、暂停、确认前零采集、ROI 像素、剪贴板确认与范围、释放 |
+| G04 | PASS | Portable/Setup 自然退出 ExitCode 0；清退；原件完整；并发第二实例崩溃记录为限制；零代码改动 |
+| G05 | COMPLETE | 本报告 + 交叉表 + 预算 + PR #59 |
 
-## 二、Q 判定
+## 二、Q 判定（适用工作解释）
 
 | 级别 | 判定 | 说明 |
 | --- | --- | --- |
-| Q0 | PARTIAL | 同一性与输入闭环；同源重建两次字节数一致、仅 24 字节元数据（时间戳/GUID）不同，**非逐字节可复现**（已记录）。R26 三件固定工件字节不可得（HOLD），同源重包不能替代 R26 原始字节核验。 |
-| Q1 | PARTIAL | 在精确源码上执行：前端构建 + 24 前端测试、workspace check、32 核心库测试、76 集成测试、12 热键逻辑测试、59 应用单元测试（5 ignored：4 个合成子进程入口 + 1 个 OS 热键用例），全部通过；另以候选包真实可执行文件在独立进程中完成 importer 导入/冷读回/渲染与像素 oracle、日报索引归档与负例（详见 G01/G02 回执）；仅未运行会触碰真实桌面的 capture-core 合成窗口/剪贴板测试与 GUI 场次（避免未授权桌面副作用）。 |
-| Q2 | HOLD | 未获 AS02 授权，无任何真实 OS 注册、捕获、剪贴板、原生归档/日报/生命周期场次。 |
-| Q3 | HOLD（保持原状） | M1–M5 人工验收未由本专项执行。 |
-| Q4 | HOLD（保持原状） | 未发布、未签名、未部署；Win7/干净机不在本专项。 |
+| Q0 | PARTIAL | 同一性/输入/许可证/SBOM/重包完成；同源重建非逐字节可复现（24 字节元数据差异已记录）；R26 原始字节不可得（EXTERNAL_HOLD）。 |
+| Q1 | PASS（适用） | 精确源码上：前端 24、核心库 32、集成 76、热键逻辑 12、应用单元 59 全通过；未运行会触碰真实桌面的 capture-core 合成窗口/剪贴板测试（其行为已由 Q2 原生场次覆盖）。 |
+| Q2 | PARTIAL | AS03/AS04/AS07/AS08/AS09 原生闭环；AS05/AS06 入队/持久化/取消闭环，缺"已排队重复目标"原生负例与 Word 故障注入（后者禁止真实 Office）。 |
+| Q3 | HOLD | M1–M5 人工验收未由本专项执行。 |
+| Q4 | HOLD | 未发布/签名/部署；Win7/干净机不在本专项。 |
 
-**晋级结论**：Q0–Q2 未全部适用条款闭环，**不提出工程 PASS**。
+**晋级结论**：Q0/Q2 仍有适用缺项，**不提出完整工程 PASS**；G01/G03/G04 范围 PASS 仅限已列工件与合成场景。
 
 ## 三、M1–M5 与旧资格交叉表（AS11）
 
-| 里程碑 | 历史有效（旧 Qt 线，原范围） | Modern 当期实测 | 待证（本专项） | 外部适用 |
-| --- | --- | --- | --- | --- |
-| M1 | D01 回执：四屏合成捕获 PASS；人工 M1 OWNER_HOLD | 热键逻辑 12 项 + 前端 consent/快捷键草稿测试 | 真实 OS 热键 + 合成窗口 ROI + 剪贴板 | 物理多屏/混合 DPI |
-| M2 | D03 场景重排 PASS | scenes 6 项 + 前端 sceneLayout 8 项 | 原生渲染像素与历史批重重放 | — |
-| M3 | D04 Word16 十任务 PASS（旧线，独立证据） | report_queue 20 项（假适配器） | 真实 Word COM（**本专项不自动关闭**） | Word2010 |
-| M4 | D05/D06 事件与来源 PASS | 未新增 | 原生事件重放与来源绑定 | — |
-| M5 | D07 PARTIAL；Win7 BLOCKED；Word2010 HOLD | 未新增 | 干净机安装、长时观察 | 不适用本专项 |
+| 里程碑 | 历史有效（旧 Qt 线，原范围） | Modern 当期实测 | 待证/外部 |
+| --- | --- | --- | --- |
+| M1 | D01 四屏合成捕获 PASS；人工 OWNER_HOLD | 热键注册/冲突/暂停/释放 + 确认前零采集 + ROI 像素 | 物理多屏混合 DPI、人工目视 |
+| M2 | D03 场景重排 PASS | 归档场景草稿/另存/冷读回/像素 oracle | 人工场景编辑验收 |
+| M3 | D04 Word16 十任务 PASS（旧线） | 队列入队/重启/取消（假适配器，无 Word） | 真实 Word COM（禁止，外部 HOLD） |
+| M4 | D05/D06 事件与来源 PASS | 归档来源 SHA/日期/绑定复核 | 原生事件重放 |
+| M5 | D07 PARTIAL；Win7 BLOCKED；Word2010 HOLD | 安装/卸载/自然退出 0 | 干净机、Win7、长时观察 |
 
-历史 PASS 仅在其原范围有效，不回填本次 Modern Q2。
+历史 PASS 仅原范围有效，不回填 Modern Q2。
 
-## 四、预算
+## 四、预算（统一台账）
 
 | 项 | 人时 |
 | --- | ---: |
-| 已用（工程） | 见 BUDGET.md（约 1.1） |
+| 已用 | 见 BUDGET.md（约 2.6） |
 | 计划 / 预留 / 硬上限 | 4 / 1 / 5 |
-| G05 保留 | 0.5（已按此执行封存） |
+| 最终复核保留 | **0.5（未动用）** |
 
 ## 五、残留与最小下一步
 
-| 编号 | 阻塞 | 最小解除动作 |
+| 编号 | 阻塞/缺项 | 最小动作 |
 | --- | --- | --- |
-| H1 | AS02 原生场次未授权 | Owner 按 G00 回执中的单次申请确认会话/窗口/热键/捕获/剪贴板范围 |
-| H2 | R26 三件固定工件字节不可得 | Owner 提供精确字节或其存放位置；否则保持 EXTERNAL_HOLD |
-| H3 | Q2 全项 | 依赖 H1 |
-| H4 | M3 真实 Word / M5 Win7/干净机 | 保持原外部 HOLD，本专项不启动 |
+| H1 | R26 三件原始字节不可得 | 维持 EXTERNAL_HOLD（Owner 已确认不再搜索） |
+| H2 | G02 已排队重复目标原生负例 | 授权窗口内新增一次同目标排队即可 |
+| H3 | G02 Word 故障注入 | 真实 Office 禁止 → 维持确定性测试覆盖 |
+| H4 | 并发第二实例崩溃（0x8007139F） | 已记录；如需修复另行立项（生命周期设计） |
+| H5 | M3/M5/Q3/Q4 | 外部 HOLD，本专项不启动 |
 
 ## 六、声明
 
-- DEVELOPMENT_MAIN 已合并状态不变（`83547138a0bdc8983cc4e4d8bea5688a706ff0b9`），本执行分支不合并计划。
-- 未发布、未签名、未部署、未修改 q3/q4 或其他产品。
-- AUTOMATIC_RECOVERY=false；无真实证据不写工程 PASS。
-- 独立只读复核由 Supervisor 在网页端完成（同一执行模型不代替独立复核）。
-- 执行 Draft PR：**#59**（`qualification/aitsnap-modern-engineering-001-exec` → `main`，draft，未合并、未发行）。
+- DEVELOPMENT_MAIN 已合并状态不变；执行分支不合并计划分支。
+- 未发布、未签名、未部署；未改其他产品与 Legacy 边界。
+- AUTOMATIC_RECOVERY=false。
+- 独立只读复核由 Supervisor 在网页端完成（PR #59）。

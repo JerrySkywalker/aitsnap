@@ -48,6 +48,18 @@
 | 差异 | 全文件仅 **24 字节**不同：PE TimeDateStamp 低 2 字节（偏移 280–281）、CodeView/调试目录 GUID 与相邻字段（偏移 8,812,836 / 8,812,864 / 8,812,892 / 8,814,664–8,814,679）；其余字节全部一致 |
 | 结论 | **输入固定、代码段一致、非逐字节可复现**（元数据差异）。资格结论按“同源重建行为等价”表述，不宣称 bit-for-bit 可复现。 |
 
+## Setup 工件绑定（安装版，独立证据）
+
+| 项 | 值 |
+| --- | --- |
+| Setup 文件 | `AITSnap Modern_0.1.0-rc.2_x64-setup.exe` `18e4c717…` |
+| 安装方式 | `/S` 静默、currentUser；安装 exit 0 |
+| 安装位置 | `C:\Users\jerry\AppData\Local\AITSnap Modern` |
+| 安装后 PE | `aitsnap-modern.exe` 11,856,384 B，SHA-256 `06192b02…`（与 Portable ZIP 内 `dc0c0bec…` 不同 —— 打包器补丁阶段差异，分列不混用） |
+| 版本资源 | FileVersion/ProductVersion `0.1.0-rc.2`，ProductName `AITSnap Modern` |
+| 运行证据 | 归档预览来源 SHA `f2bd0944…`；自然退出 ExitCode 0 |
+| 卸载 | `uninstall.exe /S` exit 0；安装目录移除、卸载注册项消失 |
+
 ## 独立复核（第二次读取，2026-12-06）
 
 | 检查 | 结果 |
