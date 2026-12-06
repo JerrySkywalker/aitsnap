@@ -2,6 +2,8 @@
 
 [中文说明](README.zh-CN.md)
 
+**Modern development baseline.** The [Windows Modern source and build guide](modern/README.md) is maintained separately from the existing Qt deliverables, including v0.10.1. Modern native archive migration, daily-report replay, real global hotkey qualification, Office, physical display and target-OS coverage remain open. Use a dedicated synthetic workspace. Capture and live preview require native consent, and the default hotkey opens the workbench only. Capture shortcut groups and daily-report offers require explicit setup, with native confirmation still required for the operation. See the [architecture map](docs/ARCHITECTURE-INDEX.md) and [acceptance matrix](docs/requirements/ACCEPTANCE-MATRIX.md).
+
 AITSnap is an open-source desktop application project for assembling screenshots
 and associating them with test execution records.
 

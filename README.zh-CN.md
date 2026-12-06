@@ -1,5 +1,7 @@
 # AITSnap 中文说明
 
+**Modern 开发基线。** [Windows Modern 源码与构建](modern/README.md) 独立于既有 Qt 发行（含 v0.10.1）。归档迁移、旧日报、动态全局热键、Office、物理显示器与目标系统原生资格仍待核验。请使用独立合成工作区。截屏和实时预览必须经原生确认，默认全局热键仅打开工作台；采集热键组和日报提示须显式配置，执行仍需确认。维护时查阅[架构图](docs/ARCHITECTURE-INDEX.md)和[验收矩阵](docs/requirements/ACCEPTANCE-MATRIX.md)。
+
 [English README](README.md)
 
 AITSnap 是面向截图整理与试验执行记录关联的开源桌面软件项目。
