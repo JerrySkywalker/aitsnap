@@ -38,6 +38,15 @@
 
 > 该组工件是**开发者 QA 候选**，未经真实原生 Q2/G01–G04 场次，不构成发行候选。
 
+## 独立复核（第二次读取，2026-12-06）
+
+| 检查 | 结果 |
+| --- | --- |
+| ZIP 载荷 vs `BUILD-RECEIPT.json` | **8/8** 名称、字节数、SHA-256 全部一致 |
+| PE 版本资源 | FileVersion=ProductVersion=`0.1.0-rc.2`，ProductName=`AITSnap Modern` |
+| 许可证包 | 260 个组件组、464 个文件、空文件 0、空组 0 |
+| SBOM | 263 组件、263 唯一 purl、263 带许可证表达式；`ait:source:git=f85490f8…`；应用 `aitsnap-modern 0.1.0-rc.2` |
+
 ## Setup（NSIS，本地 QA 打包）
 
 | 工件 | 字节 | SHA-256 |

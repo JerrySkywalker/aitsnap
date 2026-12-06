@@ -22,8 +22,8 @@
 | Gate | 状态 | 说明 |
 | --- | --- | --- |
 | G00 | PARTIAL | AS01 同一性/输入/重包完成；R26 原始字节 EXTERNAL_HOLD；AS02 待授权 |
-| G01 | PARTIAL（离线）/ 原生 NOT_RUN | legacy_import 12、scenes 6 通过 |
-| G02 | PARTIAL（离线）/ 原生 NOT_RUN | report_queue 20 通过 |
+| G01 | PARTIAL（离线 + headless 真实进程） | legacy_import 12、scenes 6 通过；候选 importer 完成导入→独立进程 inspect→render，四象限像素 oracle 通过，篡改/schema7 拒绝 |
+| G02 | PARTIAL（离线 + headless 真实进程） | report_queue 20 通过；v1 作业与日报索引归档、ASCII 键复核、dispatch 禁用；错误键/篡改拒绝 |
 | G03 | PARTIAL（离线）/ 原生 NOT_RUN | hotkey 12 通过（1 ignored） |
 | G04 | NOT_RUN | 无原生运行；未发现缺陷，无代码修改 |
 | G05 | COMPLETE（终态收集） | 见 `G05-QUALIFICATION-REPORT.md` |

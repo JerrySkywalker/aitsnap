@@ -9,8 +9,8 @@
 | Gate | 状态 | 依据 |
 | --- | --- | --- |
 | G00 | PARTIAL | AS01：源码/锁/公开依赖/许可证/SBOM/固定输入/CI 已核并完成同源重包；R26 精确字节不可得 → EXTERNAL_HOLD。AS02：授权申请已提交，未获批准。 |
-| G01 | PARTIAL（离线）/ 原生 NOT_RUN | legacy_import 12 项、scenes 6 项确定性测试通过；原生选择/预览/应用与冷读回未执行。 |
-| G02 | PARTIAL（离线）/ 原生 NOT_RUN | report_queue 20 项通过（重启保持、取消不可执行、冲突/不重放）；真实入队与显式确认未执行。 |
+| G01 | PARTIAL（离线 + headless 真实进程）/ GUI NOT_RUN | legacy_import 12、scenes 6 通过；候选 importer 完成导入→独立进程 inspect→render，四象限像素 oracle 一致，篡改与 schema7 拒绝且不生成目标；GUI 选择/预览/应用未执行。 |
+| G02 | PARTIAL（离线 + headless 真实进程）/ GUI NOT_RUN | report_queue 20 项通过；v1 日报作业与 daily-targets 索引归档，ASCII 键复核 1/1、dispatch 禁用，错误键/篡改拒绝；真实入队与 GUI 确认未执行。 |
 | G03 | PARTIAL（离线）/ 原生 NOT_RUN | hotkey 12 项通过（1 项 OS 注册按设计 ignored）；无任何真实热键/捕获/剪贴板动作。 |
 | G04 | NOT_RUN | 未运行原生进程；未发现可复现缺陷，故无代码修改、无增量重包需求。 |
 | G05 | COMPLETE（终态收集） | 本文件 + CROSSWALK + ARTIFACTS + 各 Gate 回执。 |
@@ -20,7 +20,7 @@
 | 级别 | 判定 | 说明 |
 | --- | --- | --- |
 | Q0 | PARTIAL | 同一性与输入闭环；R26 三件固定工件字节不可得（HOLD）。同源重包已生成并记录新哈希，不能替代 R26 原始字节核验。 |
-| Q1 | PARTIAL | 在精确源码上执行：前端构建 + 24 前端测试、workspace check、32 核心库测试、76 集成测试、12 热键逻辑测试、59 应用单元测试（5 ignored：4 个合成子进程入口 + 1 个 OS 热键用例），全部通过；仅未运行会触碰真实桌面的 capture-core 合成窗口/剪贴板测试（避免未授权桌面副作用）。 |
+| Q1 | PARTIAL | 在精确源码上执行：前端构建 + 24 前端测试、workspace check、32 核心库测试、76 集成测试、12 热键逻辑测试、59 应用单元测试（5 ignored：4 个合成子进程入口 + 1 个 OS 热键用例），全部通过；另以候选包真实可执行文件在独立进程中完成 importer 导入/冷读回/渲染与像素 oracle、日报索引归档与负例（详见 G01/G02 回执）；仅未运行会触碰真实桌面的 capture-core 合成窗口/剪贴板测试与 GUI 场次（避免未授权桌面副作用）。 |
 | Q2 | HOLD | 未获 AS02 授权，无任何真实 OS 注册、捕获、剪贴板、原生归档/日报/生命周期场次。 |
 | Q3 | HOLD（保持原状） | M1–M5 人工验收未由本专项执行。 |
 | Q4 | HOLD（保持原状） | 未发布、未签名、未部署；Win7/干净机不在本专项。 |
